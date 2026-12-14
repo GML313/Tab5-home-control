@@ -1,0 +1,15 @@
+/build/
+/build_*/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+/.vscode/
+
+# ESP-IDF and compiler outputs, even if written outside build/.
+*.bin
+*.elf
+*.map
+*.o
+*.a
+*.pyc
+__pycache__/

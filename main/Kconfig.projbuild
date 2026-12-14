@@ -1,0 +1,15 @@
+menu "Tab5 Native HMI"
+
+choice TAB5_HMI_DEFAULT_LANGUAGE
+    prompt "Default UI language"
+    default TAB5_HMI_LANG_ZH_CN
+
+config TAB5_HMI_LANG_ZH_CN
+    bool "Simplified Chinese"
+
+config TAB5_HMI_LANG_EN_US
+    bool "English"
+
+endchoice
+
+endmenu

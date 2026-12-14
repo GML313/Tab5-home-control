@@ -1,0 +1,1425 @@
+#include "audio/tab5_audio_probe.h"
+#include "bsp/esp-bsp.h"
+#include "bsp/m5stack_tab5.h"
+#include "device_control/tab5_device_control.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "input/tab5_keyboard_input.h"
+#include "media/media_service.h"
+#include "media/picture_preview.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "sdkconfig.h"
+#include "network/tab5_network_probe.h"
+#include "storage/sdcard_probe.h"
+#include "storage/usb_storage.h"
+#include "ui/shell.h"
+#include "xiaozhi/tab5_xiaozhi_service.h"
+
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+static const char *TAG = "TAB5_NATIVE";
+
+#define AUDIO_DMA_HEAP_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT)
+
+static void log_audio_dma_heap(const char *stage)
+{
+    ESP_LOGI(TAG, "AUDIO_DMA_HEAP stage=%s free=%u largest=%u",
+             stage,
+             (unsigned)heap_caps_get_free_size(AUDIO_DMA_HEAP_CAPS),
+             (unsigned)heap_caps_get_largest_free_block(AUDIO_DMA_HEAP_CAPS));
+}
+
+#if LV_USE_LOG
+static void lvgl_log_to_esp_log(lv_log_level_t level, const char *message)
+{
+    esp_log_level_t esp_level = ESP_LOG_INFO;
+    switch (level) {
+    case LV_LOG_LEVEL_TRACE:
+        esp_level = ESP_LOG_DEBUG;
+        break;
+    case LV_LOG_LEVEL_WARN:
+        esp_level = ESP_LOG_WARN;
+        break;
+    case LV_LOG_LEVEL_ERROR:
+        esp_level = ESP_LOG_ERROR;
+        break;
+    case LV_LOG_LEVEL_USER:
+    case LV_LOG_LEVEL_INFO:
+    default:
+        esp_level = ESP_LOG_INFO;
+        break;
+    }
+    esp_log_write(esp_level, "LVGL", "%s", message);
+}
+#endif
+
+static bool s_hw_probe_started;
+static bool s_network_service_requested;
+static bool s_xiaozhi_service_requested;
+static bool s_voice_page_active;
+static portMUX_TYPE s_voice_page_mux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_hardware_path_mutex;
+static bool s_media_scan_started;
+static bool s_media_playback_started;
+static media_file_list_t s_media_file_list;
+static media_file_list_t s_media_scan_scratch;
+static tab5_ui_media_item_t s_media_ui_items[MEDIA_BROWSER_MAX_ENTRIES];
+static char s_media_ui_labels[MEDIA_BROWSER_MAX_ENTRIES][256];
+static char s_media_play_path[MEDIA_PATH_MAX_LEN];
+static media_file_type_t s_media_play_type;
+static char s_current_picture_path[MEDIA_PATH_MAX_LEN];
+static tab5_picture_preview_t s_picture_preview;
+static lv_image_dsc_t s_picture_preview_image;
+static bool s_media_sd_ready;
+static bool s_media_usb_ready;
+static bool s_media_scan_had_error;
+static uint32_t s_storage_epoch;
+static portMUX_TYPE s_media_request_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_storage_epoch_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_media_stop_requested;
+static QueueHandle_t s_keyboard_input_queue;
+
+#define MEDIA_SCAN_TASK_STACK 8192
+#define MEDIA_PLAY_TASK_STACK 6144
+#define KEYBOARD_INPUT_QUEUE_LENGTH 8
+
+typedef struct {
+    uint8_t key_code;
+    uint8_t modifier;
+} keyboard_input_event_t;
+
+static void on_hardware_keyboard_input(uint8_t key_code, uint8_t modifier,
+                                       void *user_data)
+{
+    (void)user_data;
+    if (key_code == 0 || key_code == 0xFF ||
+        s_keyboard_input_queue == NULL) {
+        return;
+    }
+
+    const keyboard_input_event_t event = {
+        .key_code = key_code,
+        .modifier = modifier,
+    };
+    if (xQueueSend(s_keyboard_input_queue, &event, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Hardware keyboard input queue full; key event dropped");
+    }
+}
+
+static void keyboard_input_task(void *arg)
+{
+    (void)arg;
+    keyboard_input_event_t event;
+    for (;;) {
+        if (xQueueReceive(s_keyboard_input_queue, &event, portMAX_DELAY) !=
+            pdTRUE) {
+            continue;
+        }
+        if (bsp_display_lock(portMAX_DELAY)) {
+            tab5_ui_shell_wifi_keyboard_hid_key(event.key_code,
+                                               event.modifier);
+            bsp_display_unlock();
+        } else {
+            ESP_LOGW(TAG, "Could not lock LVGL for keyboard input");
+        }
+    }
+}
+
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+#define STATUS_TOUCH_RECEIVED      "触控已收到"
+#define STATUS_NETWORK_FAILED     "网络扫描失败"
+#define STATUS_XIAOZHI_READY       "请先在设置中连接 Wi-Fi"
+#define STATUS_XIAOZHI_WIFI_READY  "Wi-Fi 已连接，点开始小智"
+#define STATUS_XIAOZHI_BOOTSTRAP   "正在连接小智服务"
+#define STATUS_XIAOZHI_ACTIVATING  "正在激活小智设备"
+#define STATUS_XIAOZHI_REACTIVATING "正在重新激活小智"
+#define STATUS_XIAOZHI_ALREADY_ACTIVE "小智已连接，当前自动聆听中"
+#define STATUS_XIAOZHI_CONNECT_IN_PROGRESS "小智连接处理中，请稍候"
+#define STATUS_XIAOZHI_CONNECTING "正在建立小智连接"
+#define STATUS_XIAOZHI_CONNECTED  "小智已连接，正在打开语音通道"
+#define STATUS_XIAOZHI_AUDIO_READY "小智就绪，点开始聆听"
+#define STATUS_XIAOZHI_LISTENING  "自动聆听中，说完停顿后自动回复"
+#define STATUS_XIAOZHI_WAITING    "语音已发送，等待小智回复"
+#define STATUS_XIAOZHI_SPEAKING   "小智正在回复"
+#define STATUS_XIAOZHI_DISCONNECTED "小智已断开"
+#define STATUS_XIAOZHI_FAILED      "小智连接失败"
+#define STATUS_WIFI_STARTING      "Wi-Fi 启动中"
+#define STATUS_WIFI_READY         "Wi-Fi 已就绪，请扫描"
+#define STATUS_WIFI_SCANNING      "正在扫描 Wi-Fi"
+#define STATUS_WIFI_SCAN_FAILED  "Wi-Fi 扫描失败"
+#define STATUS_WIFI_CONNECTING    "正在连接 Wi-Fi"
+#define STATUS_WIFI_CONNECTED    "Wi-Fi 已连接"
+#define STATUS_WIFI_DISCONNECTED "Wi-Fi 已断开"
+#define STATUS_WIFI_FAILED       "Wi-Fi 操作失败"
+#define STATUS_AUDIO_PENDING      "点按设置运行诊断"
+#define STATUS_STORAGE_PENDING    "点按设置运行诊断"
+#define STATUS_CONTROL_PENDING    "屏幕亮度可调，机器控制协议待定"
+#define STATUS_DIAGNOSTIC_PENDING "点按开始硬件诊断"
+#define STATUS_AUDIO_RUNNING      "音频诊断中"
+#define STATUS_STORAGE_RUNNING    "存储诊断中"
+#define STATUS_AUDIO_OK           "音频成功"
+#define STATUS_AUDIO_FAILED       "音频失败"
+#define STATUS_STORAGE_OK         "SD卡已挂载"
+#define STATUS_STORAGE_FAILED     "SD卡未就绪"
+#define STATUS_TASK_FAILED        "诊断任务启动失败"
+#define STATUS_MEDIA_SCANNING     "正在扫描 SD / USB"
+#define STATUS_MEDIA_SOURCES_NONE "SD / USB 未就绪"
+#define STATUS_MEDIA_SCAN_FAILED  "存储读取失败"
+#define STATUS_USB_AVAILABLE      "USB 已连接，请点扫描"
+#define STATUS_USB_REMOVED        "USB 已移除，请重新扫描"
+#define STATUS_USB_FAILED         "USB 盘不可用（需 FAT）"
+#define STATUS_MEDIA_PLAYING      "播放中"
+#define STATUS_MEDIA_PLAY_STOPPED "PLAYBACK STOPPED"
+#define STATUS_MEDIA_PLAY_DONE    "PLAYBACK FINISHED"
+#define STATUS_MEDIA_PLAY_FAILED  "播放失败"
+#define STATUS_PICTURE_READY      "图片浏览"
+#define STATUS_PICTURE_FAILED     "图片失败"
+#define STATUS_MEDIA_BUSY         "MEDIA TASK RUNNING"
+#else
+#define STATUS_TOUCH_RECEIVED      "TOUCH RECEIVED"
+#define STATUS_NETWORK_FAILED     "NETWORK SCAN FAILED"
+#define STATUS_XIAOZHI_READY       "CONNECT WI-FI IN SETTINGS"
+#define STATUS_XIAOZHI_WIFI_READY  "WI-FI READY; TAP CONNECT"
+#define STATUS_XIAOZHI_BOOTSTRAP   "CONNECTING TO XIAOZHI SERVICE"
+#define STATUS_XIAOZHI_ACTIVATING  "ACTIVATING XIAOZHI DEVICE"
+#define STATUS_XIAOZHI_REACTIVATING "REACTIVATING XIAOZHI"
+#define STATUS_XIAOZHI_ALREADY_ACTIVE "XIAOZHI ONLINE; AUTO-LISTENING"
+#define STATUS_XIAOZHI_CONNECT_IN_PROGRESS "XIAOZHI CONNECTION IN PROGRESS"
+#define STATUS_XIAOZHI_CONNECTING "STARTING XIAOZHI TRANSPORT"
+#define STATUS_XIAOZHI_CONNECTED  "XIAOZHI CONNECTED; OPENING AUDIO"
+#define STATUS_XIAOZHI_AUDIO_READY "XIAOZHI READY; START LISTENING"
+#define STATUS_XIAOZHI_LISTENING  "AUTO-LISTENING; PAUSE TO SEND"
+#define STATUS_XIAOZHI_WAITING    "AUDIO SENT; WAITING FOR REPLY"
+#define STATUS_XIAOZHI_SPEAKING   "XIAOZHI IS SPEAKING"
+#define STATUS_XIAOZHI_DISCONNECTED "XIAOZHI DISCONNECTED"
+#define STATUS_XIAOZHI_FAILED      "XIAOZHI CONNECTION FAILED"
+#define STATUS_WIFI_STARTING      "STARTING WI-FI"
+#define STATUS_WIFI_READY         "WI-FI READY - TAP SCAN"
+#define STATUS_WIFI_SCANNING      "SCANNING WI-FI"
+#define STATUS_WIFI_SCAN_FAILED  "WI-FI SCAN FAILED"
+#define STATUS_WIFI_CONNECTING    "CONNECTING TO WI-FI"
+#define STATUS_WIFI_CONNECTED    "WI-FI CONNECTED"
+#define STATUS_WIFI_DISCONNECTED "WI-FI DISCONNECTED"
+#define STATUS_WIFI_FAILED       "WI-FI OPERATION FAILED"
+#define STATUS_AUDIO_PENDING      "TAP SETTINGS TO TEST"
+#define STATUS_STORAGE_PENDING    "TAP SETTINGS TO TEST"
+#define STATUS_CONTROL_PENDING    "DISPLAY BRIGHTNESS READY; MACHINE PROTOCOL TBD"
+#define STATUS_DIAGNOSTIC_PENDING "TAP TO START DIAGNOSTICS"
+#define STATUS_AUDIO_RUNNING      "AUDIO DIAGNOSTIC RUNNING"
+#define STATUS_STORAGE_RUNNING    "STORAGE DIAGNOSTIC RUNNING"
+#define STATUS_AUDIO_OK           "AUDIO OK"
+#define STATUS_AUDIO_FAILED       "AUDIO FAILED"
+#define STATUS_STORAGE_OK         "SD CARD MOUNTED"
+#define STATUS_STORAGE_FAILED     "SD CARD NOT READY"
+#define STATUS_TASK_FAILED        "FAILED TO START DIAGNOSTICS"
+#define STATUS_MEDIA_SCANNING     "SCANNING SD CARD"
+#define STATUS_MEDIA_PLAYING      "PLAYING"
+#define STATUS_MEDIA_PLAY_STOPPED "PLAYBACK STOPPED"
+#define STATUS_MEDIA_PLAY_DONE    "PLAYBACK FINISHED"
+#define STATUS_MEDIA_PLAY_FAILED  "PLAYBACK FAILED"
+#define STATUS_PICTURE_READY      "PICTURE PREVIEW"
+#define STATUS_PICTURE_FAILED     "JPEG OPEN FAILED"
+#define STATUS_MEDIA_BUSY         "MEDIA TASK RUNNING"
+#define STATUS_MEDIA_SOURCES_NONE "NO SD / USB MEDIA"
+#define STATUS_MEDIA_SCAN_FAILED  "STORAGE READ FAILED"
+#define STATUS_USB_AVAILABLE      "USB READY - TAP SCAN"
+#define STATUS_USB_REMOVED        "USB REMOVED - RESCAN"
+#define STATUS_USB_FAILED         "USB DRIVE UNAVAILABLE"
+#endif
+
+static void set_module_status(tab5_ui_module_id_t module, const char *text)
+{
+    if (bsp_display_lock(portMAX_DELAY)) {
+        tab5_ui_shell_set_module_status(module, text);
+        bsp_display_unlock();
+    }
+}
+
+static bool xiaozhi_state_owns_voice_status(tab5_xiaozhi_state_t state)
+{
+    return state == TAB5_XIAOZHI_STATE_BOOTSTRAPPING ||
+           state == TAB5_XIAOZHI_STATE_ACTIVATING ||
+           state == TAB5_XIAOZHI_STATE_ACTIVATION_PENDING ||
+           state == TAB5_XIAOZHI_STATE_CONNECTING ||
+           state == TAB5_XIAOZHI_STATE_CONNECTED ||
+           state == TAB5_XIAOZHI_STATE_AUDIO_CHANNEL_OPENING ||
+           state == TAB5_XIAOZHI_STATE_AUDIO_READY ||
+           state == TAB5_XIAOZHI_STATE_LISTENING ||
+           state == TAB5_XIAOZHI_STATE_WAITING_FOR_REPLY ||
+           state == TAB5_XIAOZHI_STATE_SPEAKING;
+}
+
+static bool xiaozhi_state_is_active(tab5_xiaozhi_state_t state)
+{
+    return state == TAB5_XIAOZHI_STATE_AUDIO_READY ||
+           state == TAB5_XIAOZHI_STATE_LISTENING ||
+           state == TAB5_XIAOZHI_STATE_WAITING_FOR_REPLY ||
+           state == TAB5_XIAOZHI_STATE_SPEAKING;
+}
+
+static bool xiaozhi_state_is_connecting(tab5_xiaozhi_state_t state)
+{
+    return state == TAB5_XIAOZHI_STATE_BOOTSTRAPPING ||
+           state == TAB5_XIAOZHI_STATE_ACTIVATING ||
+           state == TAB5_XIAOZHI_STATE_CONNECTING ||
+           state == TAB5_XIAOZHI_STATE_CONNECTED ||
+           state == TAB5_XIAOZHI_STATE_AUDIO_CHANNEL_OPENING;
+}
+
+static void voice_page_set_active(bool active)
+{
+    portENTER_CRITICAL(&s_voice_page_mux);
+    s_voice_page_active = active;
+    portEXIT_CRITICAL(&s_voice_page_mux);
+}
+
+static bool voice_page_is_active(void)
+{
+    bool active;
+    portENTER_CRITICAL(&s_voice_page_mux);
+    active = s_voice_page_active;
+    portEXIT_CRITICAL(&s_voice_page_mux);
+    return active;
+}
+
+static const char *xiaozhi_status_text(tab5_xiaozhi_state_t state,
+                                       const char *detail)
+{
+    if ((state == TAB5_XIAOZHI_STATE_ACTIVATION_PENDING ||
+         state == TAB5_XIAOZHI_STATE_FAILED) &&
+        detail != NULL && detail[0] != '\0') {
+        /* Details are short service codes; chat text is never passed here. */
+        return detail;
+    }
+
+    switch (state) {
+    case TAB5_XIAOZHI_STATE_IDLE:
+    case TAB5_XIAOZHI_STATE_WAITING_WIFI:
+        return STATUS_XIAOZHI_READY;
+    case TAB5_XIAOZHI_STATE_BOOTSTRAPPING:
+        return STATUS_XIAOZHI_BOOTSTRAP;
+    case TAB5_XIAOZHI_STATE_ACTIVATING:
+    case TAB5_XIAOZHI_STATE_ACTIVATION_PENDING:
+        return STATUS_XIAOZHI_ACTIVATING;
+    case TAB5_XIAOZHI_STATE_CONNECTING:
+        return STATUS_XIAOZHI_CONNECTING;
+    case TAB5_XIAOZHI_STATE_CONNECTED:
+        return STATUS_XIAOZHI_CONNECTED;
+    case TAB5_XIAOZHI_STATE_AUDIO_CHANNEL_OPENING:
+        return STATUS_XIAOZHI_CONNECTED;
+    case TAB5_XIAOZHI_STATE_AUDIO_READY:
+        return STATUS_XIAOZHI_AUDIO_READY;
+    case TAB5_XIAOZHI_STATE_LISTENING:
+        return STATUS_XIAOZHI_LISTENING;
+    case TAB5_XIAOZHI_STATE_WAITING_FOR_REPLY:
+        return STATUS_XIAOZHI_WAITING;
+    case TAB5_XIAOZHI_STATE_SPEAKING:
+        return STATUS_XIAOZHI_SPEAKING;
+    case TAB5_XIAOZHI_STATE_DISCONNECTED:
+        return STATUS_XIAOZHI_DISCONNECTED;
+    case TAB5_XIAOZHI_STATE_FAILED:
+        return STATUS_XIAOZHI_FAILED;
+    default:
+        return STATUS_XIAOZHI_READY;
+    }
+}
+
+static void on_xiaozhi_state_changed(tab5_xiaozhi_state_t state,
+                                     const char *detail, void *user_data)
+{
+    (void)user_data;
+    set_module_status(TAB5_UI_MODULE_VOICE_ASSISTANT,
+                      xiaozhi_status_text(state, detail));
+}
+
+static void on_xiaozhi_brightness_changed(int percent, void *user_data)
+{
+    (void)user_data;
+    if (bsp_display_lock(portMAX_DELAY)) {
+        tab5_ui_shell_set_display_brightness(percent);
+        bsp_display_unlock();
+    }
+}
+
+static void hardware_probe_task(void *arg)
+{
+    (void)arg;
+
+    (void)xSemaphoreTake(s_hardware_path_mutex, portMAX_DELAY);
+    ESP_LOGI(TAG, "HARDWARE_DIAGNOSTICS_STARTED");
+    set_module_status(TAB5_UI_MODULE_SETTINGS, STATUS_AUDIO_RUNNING);
+    const esp_err_t audio_result = tab5_audio_probe_run_once();
+
+    set_module_status(TAB5_UI_MODULE_SETTINGS, STATUS_STORAGE_RUNNING);
+    const esp_err_t storage_result = storage_sdcard_probe_mount();
+    xSemaphoreGive(s_hardware_path_mutex);
+
+    set_module_status(TAB5_UI_MODULE_PICTURES,
+                      storage_result == ESP_OK ? STATUS_STORAGE_OK : STATUS_STORAGE_FAILED);
+
+    if (bsp_display_lock(portMAX_DELAY)) {
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+        if (audio_result == ESP_OK && storage_result == ESP_OK) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            "音频成功，SD卡已挂载");
+        } else if (audio_result == ESP_OK) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            "音频成功，SD卡未就绪");
+        } else if (storage_result == ESP_OK) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            "音频失败，SD卡已挂载");
+        } else {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            "音频失败，SD卡未就绪");
+        }
+#else
+        if (audio_result == ESP_OK && storage_result == ESP_OK) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            "AUDIO OK, SD CARD MOUNTED");
+        } else if (audio_result == ESP_OK) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            "AUDIO OK, SD CARD NOT READY");
+        } else if (storage_result == ESP_OK) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            "AUDIO FAILED, SD CARD MOUNTED");
+        } else {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            "AUDIO AND STORAGE FAILED");
+        }
+#endif
+        s_hw_probe_started = false;
+        bsp_display_unlock();
+    } else {
+        s_hw_probe_started = false;
+    }
+
+    ESP_LOGI(TAG, "HARDWARE_DIAGNOSTICS_FINISHED audio=%s storage=%s",
+             esp_err_to_name(audio_result), esp_err_to_name(storage_result));
+    vTaskDelete(NULL);
+}
+
+static const char *module_name(tab5_ui_module_id_t module)
+{
+    switch (module) {
+    case TAB5_UI_MODULE_VOICE_ASSISTANT:
+        return "voice_assistant";
+    case TAB5_UI_MODULE_MUSIC:
+        return "music";
+    case TAB5_UI_MODULE_PICTURES:
+        return "pictures";
+    case TAB5_UI_MODULE_DEVICE_CONTROL:
+        return "device_control";
+    case TAB5_UI_MODULE_SETTINGS:
+        return "settings";
+    default:
+        return "unknown";
+    }
+}
+
+static bool queue_hardware_probe(void)
+{
+    if (s_hw_probe_started) {
+        return false;
+    }
+    if (s_hardware_path_mutex == NULL) {
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                        STATUS_TASK_FAILED);
+        ESP_LOGE(TAG, "Hardware path mutex is unavailable");
+        return false;
+    }
+
+    s_hw_probe_started = true;
+    tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                    STATUS_AUDIO_RUNNING);
+    if (xTaskCreate(hardware_probe_task, "tab5_hw_probe", 6144,
+                    NULL, 5, NULL) != pdPASS) {
+        s_hw_probe_started = false;
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                        STATUS_TASK_FAILED);
+        ESP_LOGE(TAG, "Could not create hardware diagnostics task");
+        return false;
+    }
+
+    ESP_LOGI(TAG, "HARDWARE_DIAGNOSTICS_QUEUED");
+    return true;
+}
+
+static void network_service_event(const tab5_network_event_t *event,
+                                  void *context)
+{
+    (void)context;
+    if (event == NULL) {
+        return;
+    }
+
+    char status[96];
+    const char *voice_status = NULL;
+    bool update_access_points = false;
+    bool clear_access_points = false;
+    tab5_network_access_point_t access_points[TAB5_NETWORK_MAX_ACCESS_POINTS];
+    tab5_ui_wifi_access_point_t ui_access_points[TAB5_NETWORK_MAX_ACCESS_POINTS];
+    size_t access_point_count = 0;
+    bool truncated = false;
+
+    switch (event->type) {
+    case TAB5_NETWORK_EVENT_SERVICE_READY:
+        (void)snprintf(status, sizeof(status), "%s", STATUS_WIFI_READY);
+        voice_status = STATUS_WIFI_READY;
+        break;
+    case TAB5_NETWORK_EVENT_SERVICE_FAILED:
+        (void)snprintf(status, sizeof(status), "%s", STATUS_WIFI_FAILED);
+        voice_status = STATUS_NETWORK_FAILED;
+        break;
+    case TAB5_NETWORK_EVENT_SCAN_COMPLETE: {
+        const esp_err_t result = tab5_network_get_access_points(
+            access_points, TAB5_NETWORK_MAX_ACCESS_POINTS,
+            &access_point_count, &truncated);
+        if (result == ESP_OK) {
+            for (size_t i = 0; i < access_point_count; ++i) {
+                ui_access_points[i].ssid = access_points[i].ssid;
+                ui_access_points[i].rssi = access_points[i].rssi;
+                ui_access_points[i].secured = access_points[i].secured;
+            }
+            update_access_points = true;
+        } else {
+            clear_access_points = true;
+            ESP_LOGW(TAG, "Could not read Wi-Fi scan results: %s",
+                     esp_err_to_name(result));
+        }
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+        (void)snprintf(status, sizeof(status), "扫描完成：%u 个网络%s",
+                       (unsigned)access_point_count,
+                       truncated ? "（列表已截断）" : "");
+#else
+        (void)snprintf(status, sizeof(status), "SCAN COMPLETE: %u NETWORKS%s",
+                       (unsigned)access_point_count,
+                       truncated ? " (LIST TRUNCATED)" : "");
+#endif
+        voice_status = status;
+        break;
+    }
+    case TAB5_NETWORK_EVENT_CONNECTING:
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+        (void)snprintf(status, sizeof(status), "正在连接：%.32s", event->ssid);
+#else
+        (void)snprintf(status, sizeof(status), "CONNECTING: %.32s", event->ssid);
+#endif
+        voice_status = STATUS_WIFI_CONNECTING;
+        break;
+    case TAB5_NETWORK_EVENT_GOT_IP:
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+        (void)snprintf(status, sizeof(status), "已连接：%.32s%s", event->ssid,
+                       event->storage_error == ESP_OK ? "" : "（保存失败）");
+#else
+        (void)snprintf(status, sizeof(status), "CONNECTED: %.32s%s", event->ssid,
+                       event->storage_error == ESP_OK ? "" : " (SAVE FAILED)");
+#endif
+        voice_status = status;
+        break;
+    case TAB5_NETWORK_EVENT_DISCONNECTED:
+        (void)snprintf(status, sizeof(status), "%s", STATUS_WIFI_DISCONNECTED);
+        voice_status = STATUS_WIFI_DISCONNECTED;
+        break;
+    case TAB5_NETWORK_EVENT_CONNECT_FAILED:
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+        (void)snprintf(status, sizeof(status), "连接失败（原因 %ld）",
+                       (long)event->disconnect_reason);
+#else
+        (void)snprintf(status, sizeof(status), "CONNECTION FAILED (%ld)",
+                       (long)event->disconnect_reason);
+#endif
+        voice_status = STATUS_NETWORK_FAILED;
+        break;
+    case TAB5_NETWORK_EVENT_OPERATION_FAILED:
+        if (event->operation == TAB5_NETWORK_OPERATION_SCAN) {
+            (void)snprintf(status, sizeof(status), "%s", STATUS_WIFI_SCAN_FAILED);
+            clear_access_points = true;
+        } else {
+            (void)snprintf(status, sizeof(status), "%s", STATUS_WIFI_FAILED);
+        }
+        voice_status = status;
+        ESP_LOGW(TAG, "Wi-Fi operation %d failed: %s",
+                 (int)event->operation, esp_err_to_name(event->error));
+        break;
+    case TAB5_NETWORK_EVENT_CREDENTIALS_SAVED:
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+        (void)snprintf(status, sizeof(status), "网络已保存到设备");
+#else
+        (void)snprintf(status, sizeof(status), "WI-FI CREDENTIALS SAVED");
+#endif
+        voice_status = STATUS_WIFI_CONNECTED;
+        break;
+    case TAB5_NETWORK_EVENT_CREDENTIALS_SAVE_FAILED:
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+        (void)snprintf(status, sizeof(status), "连接成功，但保存网络失败");
+#else
+        (void)snprintf(status, sizeof(status), "CONNECTED, CREDENTIAL SAVE FAILED");
+#endif
+        voice_status = STATUS_WIFI_CONNECTED;
+        break;
+    case TAB5_NETWORK_EVENT_CREDENTIALS_CLEARED:
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+        (void)snprintf(status, sizeof(status), "已清除保存的网络");
+#else
+        (void)snprintf(status, sizeof(status), "SAVED NETWORK CLEARED");
+#endif
+        break;
+    default:
+        return;
+    }
+
+    if (bsp_display_lock(portMAX_DELAY)) {
+        if (event->type == TAB5_NETWORK_EVENT_GOT_IP) {
+            tab5_ui_shell_clear_wifi_password();
+        }
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS, status);
+        const tab5_xiaozhi_state_t xiaozhi_state =
+            tab5_xiaozhi_service_get_state();
+        if (voice_status != NULL &&
+            !xiaozhi_state_owns_voice_status(xiaozhi_state) &&
+            xiaozhi_state != TAB5_XIAOZHI_STATE_FAILED) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_VOICE_ASSISTANT,
+                                            voice_status);
+        }
+        if (update_access_points) {
+            tab5_ui_shell_set_wifi_access_points(
+                ui_access_points, access_point_count, truncated);
+        } else if (clear_access_points) {
+            tab5_ui_shell_set_wifi_access_points(NULL, 0, false);
+        }
+        bsp_display_unlock();
+    }
+
+    ESP_LOGI(TAG, "WIFI_SERVICE_EVENT type=%d operation=%d error=%s",
+             (int)event->type, (int)event->operation,
+             esp_err_to_name(event->error));
+
+    if (event->type == TAB5_NETWORK_EVENT_GOT_IP &&
+        voice_page_is_active() && s_xiaozhi_service_requested &&
+        tab5_xiaozhi_service_get_state() ==
+            TAB5_XIAOZHI_STATE_WAITING_WIFI) {
+        ESP_LOGI(TAG, "XIAOZHI_AUTO_CONNECT reason=wifi_ready");
+        const esp_err_t err = tab5_xiaozhi_service_connect();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Xiaozhi auto-connect queue failed: %s",
+                     esp_err_to_name(err));
+        }
+    }
+}
+
+static esp_err_t ensure_network_service_started(void)
+{
+    if (s_network_service_requested) {
+        return ESP_OK;
+    }
+
+    s_network_service_requested = true;
+    const esp_err_t err = tab5_network_service_start(network_service_event,
+                                                    NULL);
+    if (err != ESP_OK) {
+        s_network_service_requested = false;
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                        STATUS_WIFI_FAILED);
+        ESP_LOGE(TAG, "Could not start Wi-Fi service: %s",
+                 esp_err_to_name(err));
+        return err;
+    }
+
+    switch (tab5_network_service_get_state()) {
+    case TAB5_NETWORK_STATE_READY:
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                        STATUS_WIFI_READY);
+        break;
+    case TAB5_NETWORK_STATE_CONNECTED:
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                        STATUS_WIFI_CONNECTED);
+        break;
+    case TAB5_NETWORK_STATE_FAILED:
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                        STATUS_WIFI_FAILED);
+        break;
+    default:
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                        STATUS_WIFI_STARTING);
+        break;
+    }
+    return ESP_OK;
+}
+
+static void on_wifi_action(tab5_ui_wifi_action_t action, const char *ssid,
+                           const char *password, bool remember_credentials,
+                           void *user_data)
+{
+    (void)user_data;
+    if (action == TAB5_UI_WIFI_ACTION_DIAGNOSTICS) {
+        (void)queue_hardware_probe();
+        return;
+    }
+
+    if (ensure_network_service_started() != ESP_OK) {
+        return;
+    }
+
+    esp_err_t err = ESP_ERR_NOT_SUPPORTED;
+    switch (action) {
+    case TAB5_UI_WIFI_ACTION_SCAN:
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                        STATUS_WIFI_SCANNING);
+        err = tab5_network_scan();
+        break;
+    case TAB5_UI_WIFI_ACTION_CONNECT:
+        err = tab5_network_connect(ssid, password, remember_credentials);
+        if (err == ESP_OK) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            STATUS_WIFI_CONNECTING);
+        }
+        break;
+    case TAB5_UI_WIFI_ACTION_DISCONNECT:
+        err = tab5_network_disconnect();
+        if (err == ESP_OK) {
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            "正在断开 Wi-Fi");
+#else
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            "DISCONNECTING WI-FI");
+#endif
+        }
+        break;
+    case TAB5_UI_WIFI_ACTION_CONNECT_SAVED:
+        err = tab5_network_connect_saved();
+        if (err == ESP_OK) {
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            "正在读取已保存网络");
+#else
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                            "LOADING SAVED WI-FI");
+#endif
+        }
+        break;
+    case TAB5_UI_WIFI_ACTION_CLEAR_SAVED:
+        err = tab5_network_clear_saved_credentials();
+        break;
+    case TAB5_UI_WIFI_ACTION_DIAGNOSTICS:
+        break;
+    }
+
+    if (err != ESP_OK) {
+        tab5_ui_shell_set_module_status(
+            TAB5_UI_MODULE_SETTINGS,
+            action == TAB5_UI_WIFI_ACTION_SCAN ? STATUS_WIFI_SCAN_FAILED
+                                               : STATUS_WIFI_FAILED);
+        ESP_LOGW(TAG, "Wi-Fi UI action %d could not be queued: %s",
+                 (int)action, esp_err_to_name(err));
+    }
+}
+
+static esp_err_t ensure_xiaozhi_service_started(void)
+{
+    if (s_xiaozhi_service_requested) {
+        return ESP_OK;
+    }
+
+    const esp_err_t err = tab5_xiaozhi_service_start(
+        on_xiaozhi_state_changed, on_xiaozhi_brightness_changed, NULL,
+        s_hardware_path_mutex);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Could not start Xiaozhi service: %s",
+                 esp_err_to_name(err));
+        return err;
+    }
+
+    s_xiaozhi_service_requested = true;
+    ESP_LOGI(TAG, "XIAOZHI_SERVICE_STARTED");
+    return ESP_OK;
+}
+
+static void on_voice_action(tab5_ui_voice_action_t action, void *user_data)
+{
+    (void)user_data;
+    if (ensure_xiaozhi_service_started() != ESP_OK) {
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_VOICE_ASSISTANT,
+                                        STATUS_XIAOZHI_FAILED);
+        return;
+    }
+
+    esp_err_t err;
+    if (action == TAB5_UI_VOICE_ACTION_REACTIVATE) {
+        const tab5_xiaozhi_state_t state =
+            tab5_xiaozhi_service_get_state();
+        if (xiaozhi_state_is_active(state)) {
+            ESP_LOGI(TAG,
+                     "XIAOZHI_PAGE_ACTION action=reactivate result=already_active state=%d",
+                     (int)state);
+            tab5_ui_shell_set_module_status(
+                TAB5_UI_MODULE_VOICE_ASSISTANT,
+                STATUS_XIAOZHI_ALREADY_ACTIVE);
+            return;
+        }
+        if (xiaozhi_state_is_connecting(state)) {
+            ESP_LOGI(TAG,
+                     "XIAOZHI_PAGE_ACTION action=reactivate result=in_progress state=%d",
+                     (int)state);
+            tab5_ui_shell_set_module_status(
+                TAB5_UI_MODULE_VOICE_ASSISTANT,
+                STATUS_XIAOZHI_CONNECT_IN_PROGRESS);
+            return;
+        }
+        if (ensure_network_service_started() != ESP_OK) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_VOICE_ASSISTANT,
+                                            STATUS_XIAOZHI_FAILED);
+            return;
+        }
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_VOICE_ASSISTANT,
+                                        STATUS_XIAOZHI_REACTIVATING);
+        ESP_LOGI(TAG,
+                 "XIAOZHI_PAGE_ACTION action=reactivate result=queue state=%d",
+                 (int)state);
+        err = tab5_xiaozhi_service_connect();
+    } else if (action == TAB5_UI_VOICE_ACTION_START_LISTENING) {
+        err = tab5_xiaozhi_service_start_listening();
+    } else {
+        err = tab5_xiaozhi_service_stop_listening();
+    }
+
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not queue Xiaozhi action: %s",
+                 esp_err_to_name(err));
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_VOICE_ASSISTANT,
+                                        STATUS_XIAOZHI_FAILED);
+    }
+}
+
+static void on_display_brightness_changed(int percent, void *user_data)
+{
+    (void)user_data;
+    const esp_err_t err = tab5_device_control_set_brightness(percent);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not set display brightness: %s",
+                 esp_err_to_name(err));
+    }
+}
+
+static uint32_t storage_epoch_get(void)
+{
+    uint32_t epoch;
+    taskENTER_CRITICAL(&s_storage_epoch_mux);
+    epoch = s_storage_epoch;
+    taskEXIT_CRITICAL(&s_storage_epoch_mux);
+    return epoch;
+}
+
+static void storage_epoch_advance(void)
+{
+    taskENTER_CRITICAL(&s_storage_epoch_mux);
+    ++s_storage_epoch;
+    taskEXIT_CRITICAL(&s_storage_epoch_mux);
+}
+
+static bool path_is_under_mount(const char *path, const char *mount)
+{
+    if (path == NULL || mount == NULL) {
+        return false;
+    }
+    const size_t mount_length = strlen(mount);
+    return strncmp(path, mount, mount_length) == 0 &&
+           (path[mount_length] == '\0' || path[mount_length] == '/');
+}
+
+static void append_media_scan_results(const media_file_list_t *source)
+{
+    if (source == NULL) {
+        return;
+    }
+
+    for (size_t i = 0; i < source->count; ++i) {
+        if (s_media_file_list.count >= MEDIA_BROWSER_MAX_ENTRIES) {
+            s_media_file_list.truncated = true;
+            break;
+        }
+        s_media_file_list.entries[s_media_file_list.count++] =
+            source->entries[i];
+    }
+    if (source->truncated) {
+        s_media_file_list.truncated = true;
+    }
+}
+
+/* Called while holding the shared filesystem mutex. A missing card does not
+ * prevent the other medium from being scanned. */
+static esp_err_t scan_media_sources(void)
+{
+    memset(&s_media_file_list, 0, sizeof(s_media_file_list));
+    s_media_sd_ready = false;
+    s_media_usb_ready = false;
+    s_media_scan_had_error = false;
+    bool any_scan_succeeded = false;
+    bool any_scan_ready = false;
+    esp_err_t last_scan_error = ESP_ERR_NOT_FOUND;
+
+    esp_err_t sd_mount_result = ESP_ERR_NOT_FOUND;
+    if (bsp_sdcard_get_handle() != NULL) {
+        sd_mount_result = ESP_OK;
+    } else {
+        sd_mount_result = storage_sdcard_probe_mount();
+    }
+    if (sd_mount_result == ESP_OK && bsp_sdcard_get_handle() != NULL) {
+        s_media_sd_ready = true;
+        any_scan_ready = true;
+        memset(&s_media_scan_scratch, 0, sizeof(s_media_scan_scratch));
+        const esp_err_t scan_result = media_browser_scan_directory(
+            storage_sdcard_mount_path(), &s_media_scan_scratch);
+        append_media_scan_results(&s_media_scan_scratch);
+        if (scan_result == ESP_OK) {
+            any_scan_succeeded = true;
+        } else {
+            s_media_scan_had_error = true;
+            last_scan_error = scan_result;
+            ESP_LOGW(TAG, "SD media scan failed: %s",
+                     esp_err_to_name(scan_result));
+        }
+    }
+
+    s_media_usb_ready = storage_usb_msc_is_mounted();
+    if (s_media_usb_ready) {
+        any_scan_ready = true;
+        memset(&s_media_scan_scratch, 0, sizeof(s_media_scan_scratch));
+        const esp_err_t scan_result = media_browser_scan_directory(
+            STORAGE_USB_MOUNT_POINT, &s_media_scan_scratch);
+        append_media_scan_results(&s_media_scan_scratch);
+        if (scan_result == ESP_OK) {
+            any_scan_succeeded = true;
+        } else {
+            s_media_scan_had_error = true;
+            last_scan_error = scan_result;
+            ESP_LOGW(TAG, "USB media scan failed: %s",
+                     esp_err_to_name(scan_result));
+        }
+    }
+
+    if (any_scan_succeeded) {
+        return ESP_OK;
+    }
+    if (any_scan_ready) {
+        return last_scan_error;
+    }
+    return sd_mount_result;
+}
+
+static void media_scan_task(void *arg)
+{
+    const tab5_ui_module_id_t module =
+        (tab5_ui_module_id_t)(uintptr_t)arg;
+    const uint32_t scan_epoch = storage_epoch_get();
+    esp_err_t result = ESP_ERR_INVALID_STATE;
+
+    if (s_hardware_path_mutex != NULL &&
+        xSemaphoreTake(s_hardware_path_mutex, portMAX_DELAY) == pdTRUE) {
+        result = scan_media_sources();
+        xSemaphoreGive(s_hardware_path_mutex);
+    }
+
+    if (bsp_display_lock(portMAX_DELAY)) {
+        s_media_scan_started = false;
+        if (scan_epoch != storage_epoch_get()) {
+            ESP_LOGI(TAG, "MEDIA_SCAN_DISCARDED storage changed during scan");
+        } else if (result != ESP_OK) {
+            tab5_ui_shell_set_media_items(module, NULL, 0, false,
+                                          s_media_sd_ready || s_media_usb_ready
+                                              ? STATUS_MEDIA_SCAN_FAILED
+                                              : STATUS_MEDIA_SOURCES_NONE);
+        } else {
+            size_t item_count = 0;
+            for (size_t i = 0; i < s_media_file_list.count; ++i) {
+                const media_file_entry_t *entry =
+                    &s_media_file_list.entries[i];
+                const bool wanted_type = module == TAB5_UI_MODULE_MUSIC
+                    ? entry->type == MEDIA_FILE_TYPE_WAV ||
+                          entry->type == MEDIA_FILE_TYPE_OGG
+                    : entry->type == MEDIA_FILE_TYPE_JPEG;
+                if (!wanted_type) {
+                    continue;
+                }
+                const char *source = path_is_under_mount(
+                                         entry->path, BSP_SD_MOUNT_POINT)
+                                         ? "[SD] "
+                                         : "[USB] ";
+                (void)snprintf(s_media_ui_labels[item_count],
+                               sizeof(s_media_ui_labels[item_count]), "%s%.248s",
+                               source, media_file_basename(entry));
+                s_media_ui_items[item_count].label =
+                    s_media_ui_labels[item_count];
+                s_media_ui_items[item_count].token = i;
+                ++item_count;
+            }
+
+            char status[96];
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+            (void)snprintf(status, sizeof(status),
+                           "%s %s / %s: %u%s",
+                           s_media_sd_ready ? "SD已就绪" : "无SD",
+                           s_media_usb_ready ? "USB已就绪" : "无USB",
+                           module == TAB5_UI_MODULE_MUSIC ? "WAV/OGG" : "JPG",
+                           (unsigned)item_count,
+                           s_media_scan_had_error ? " / 部分读取失败" : "");
+#else
+            (void)snprintf(status, sizeof(status),
+                           "%s / %s / %s: %u%s",
+                           s_media_sd_ready ? "SD READY" : "NO SD",
+                           s_media_usb_ready ? "USB READY" : "NO USB",
+                           module == TAB5_UI_MODULE_MUSIC ? "WAV/OGG" : "JPG",
+                           (unsigned)item_count,
+                           s_media_scan_had_error ? " / PARTIAL READ ERROR" : "");
+#endif
+            tab5_ui_shell_set_media_items(module, s_media_ui_items, item_count,
+                                          s_media_file_list.truncated, status);
+        }
+        bsp_display_unlock();
+    }
+
+    ESP_LOGI(TAG, "MEDIA_SCAN_FINISHED module=%s result=%s files=%u truncated=%d",
+             module_name(module), esp_err_to_name(result),
+             (unsigned)s_media_file_list.count,
+             s_media_file_list.truncated);
+    vTaskDelete(NULL);
+}
+
+static void queue_media_scan(tab5_ui_module_id_t module)
+{
+    if (s_media_scan_started) {
+        tab5_ui_shell_set_module_status(module, STATUS_MEDIA_BUSY);
+        return;
+    }
+    if (s_hardware_path_mutex == NULL) {
+        tab5_ui_shell_set_media_items(module, NULL, 0, false,
+                                      STATUS_TASK_FAILED);
+        return;
+    }
+
+    s_media_scan_started = true;
+    memset(&s_media_file_list, 0, sizeof(s_media_file_list));
+    if (module == TAB5_UI_MODULE_PICTURES) {
+        tab5_ui_shell_clear_picture();
+        tab5_picture_preview_release(&s_picture_preview);
+        memset(&s_picture_preview_image, 0, sizeof(s_picture_preview_image));
+        s_current_picture_path[0] = '\0';
+    }
+    tab5_ui_shell_set_media_items(module, NULL, 0, false,
+                                  STATUS_MEDIA_SCANNING);
+
+    if (xTaskCreate(media_scan_task, "tab5_media_scan",
+                    MEDIA_SCAN_TASK_STACK, (void *)(uintptr_t)module,
+                    5, NULL) != pdPASS) {
+        s_media_scan_started = false;
+        tab5_ui_shell_set_media_items(module, NULL, 0, false,
+                                      STATUS_TASK_FAILED);
+        ESP_LOGE(TAG, "Could not create media scan task");
+    }
+}
+
+static void set_media_stop_requested(bool stop_requested)
+{
+    portENTER_CRITICAL(&s_media_request_mux);
+    s_media_stop_requested = stop_requested;
+    portEXIT_CRITICAL(&s_media_request_mux);
+}
+
+static bool media_stop_requested(void)
+{
+    bool stop_requested;
+    portENTER_CRITICAL(&s_media_request_mux);
+    stop_requested = s_media_stop_requested;
+    portEXIT_CRITICAL(&s_media_request_mux);
+    return stop_requested;
+}
+
+static void media_playback_task(void *arg)
+{
+    (void)arg;
+    esp_err_t result = ESP_ERR_INVALID_STATE;
+
+    if (s_hardware_path_mutex != NULL &&
+        xSemaphoreTake(s_hardware_path_mutex, portMAX_DELAY) == pdTRUE) {
+        result = media_stop_requested()
+                     ? ESP_OK
+                     : s_media_play_type == MEDIA_FILE_TYPE_OGG
+                           ? media_ogg_player_play(s_media_play_path,
+                                                   MEDIA_WAV_DEFAULT_VOLUME)
+                           : media_wav_player_play(s_media_play_path,
+                                                   MEDIA_WAV_DEFAULT_VOLUME);
+        xSemaphoreGive(s_hardware_path_mutex);
+    }
+
+    if (bsp_display_lock(portMAX_DELAY)) {
+        s_media_playback_started = false;
+        tab5_ui_shell_set_module_status(
+            TAB5_UI_MODULE_MUSIC,
+            result == ESP_OK ? (media_stop_requested()
+                                    ? STATUS_MEDIA_PLAY_STOPPED
+                                    : STATUS_MEDIA_PLAY_DONE)
+                             : STATUS_MEDIA_PLAY_FAILED);
+        bsp_display_unlock();
+    }
+
+    ESP_LOGI(TAG, "MEDIA_PLAYBACK_FINISHED type=%s result=%s path=%s",
+             s_media_play_type == MEDIA_FILE_TYPE_OGG ? "OGG" : "WAV",
+             esp_err_to_name(result), s_media_play_path);
+    vTaskDelete(NULL);
+}
+
+static void on_media_event(tab5_ui_module_id_t module,
+                           tab5_ui_media_action_t action,
+                           size_t token, void *user_data)
+{
+    (void)user_data;
+
+    if (action == TAB5_UI_MEDIA_ACTION_REFRESH) {
+        queue_media_scan(module);
+        return;
+    }
+
+    if (action == TAB5_UI_MEDIA_ACTION_STOP) {
+        set_media_stop_requested(true);
+        const esp_err_t result = media_wav_player_request_stop();
+        tab5_ui_shell_set_module_status(
+            module, result == ESP_OK ? STATUS_MEDIA_PLAY_STOPPED
+                                     : STATUS_MEDIA_PLAY_FAILED);
+        return;
+    }
+
+    if (action != TAB5_UI_MEDIA_ACTION_SELECT_ITEM) {
+        return;
+    }
+    ESP_LOGI(TAG, "MEDIA_ITEM_SELECTED module=%s token=%u",
+             module_name(module), (unsigned)token);
+    if (s_media_scan_started || s_media_playback_started ||
+        token >= s_media_file_list.count) {
+        tab5_ui_shell_set_module_status(module, STATUS_MEDIA_BUSY);
+        return;
+    }
+
+    const media_file_entry_t *entry = &s_media_file_list.entries[token];
+    if (module == TAB5_UI_MODULE_PICTURES &&
+        entry->type == MEDIA_FILE_TYPE_JPEG) {
+        tab5_picture_preview_t next_preview = {0};
+        const esp_err_t decode_result = tab5_picture_preview_decode(
+            entry->path, 782, 294, &next_preview);
+        if (decode_result != ESP_OK) {
+            /* UI callbacks already run with the BSP display lock held. */
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_PICTURES,
+                                            STATUS_PICTURE_FAILED);
+            ESP_LOGW(TAG, "Could not decode JPEG preview path=%s result=%s",
+                     entry->path, esp_err_to_name(decode_result));
+            return;
+        }
+
+        tab5_picture_preview_t previous_preview = s_picture_preview;
+        s_picture_preview = next_preview;
+        s_picture_preview_image = (lv_image_dsc_t) {
+            .header = {
+                .magic = LV_IMAGE_HEADER_MAGIC,
+                .cf = LV_COLOR_FORMAT_RGB565,
+                .w = s_picture_preview.width,
+                .h = s_picture_preview.height,
+                .stride = s_picture_preview.stride,
+            },
+            .data_size = s_picture_preview.data_size,
+            .data = s_picture_preview.pixels,
+        };
+        if (!tab5_ui_shell_show_picture(&s_picture_preview_image,
+                                        entry->path)) {
+            tab5_picture_preview_release(&s_picture_preview);
+            s_picture_preview = previous_preview;
+            if (s_picture_preview.pixels != NULL) {
+                s_picture_preview_image = (lv_image_dsc_t) {
+                    .header = {
+                        .magic = LV_IMAGE_HEADER_MAGIC,
+                        .cf = LV_COLOR_FORMAT_RGB565,
+                        .w = s_picture_preview.width,
+                        .h = s_picture_preview.height,
+                        .stride = s_picture_preview.stride,
+                    },
+                    .data_size = s_picture_preview.data_size,
+                    .data = s_picture_preview.pixels,
+                };
+            } else {
+                memset(&s_picture_preview_image, 0,
+                       sizeof(s_picture_preview_image));
+                tab5_ui_shell_clear_picture();
+            }
+            ESP_LOGW(TAG, "Could not present decoded JPEG preview: %s",
+                     entry->path);
+        } else {
+            tab5_picture_preview_release(&previous_preview);
+            memcpy(s_current_picture_path, entry->path,
+                   strlen(entry->path) + 1);
+            ESP_LOGI(TAG, "PICTURE_OPENED path=%s preview=%ux%u",
+                     entry->path, (unsigned)s_picture_preview.width,
+                     (unsigned)s_picture_preview.height);
+        }
+        return;
+    }
+
+    if (module != TAB5_UI_MODULE_MUSIC ||
+        (entry->type != MEDIA_FILE_TYPE_WAV &&
+         entry->type != MEDIA_FILE_TYPE_OGG)) {
+        return;
+    }
+    if (s_hardware_path_mutex == NULL) {
+        tab5_ui_shell_set_module_status(module, STATUS_TASK_FAILED);
+        return;
+    }
+
+    memcpy(s_media_play_path, entry->path, strlen(entry->path) + 1);
+    s_media_play_type = entry->type;
+    set_media_stop_requested(false);
+    s_media_playback_started = true;
+    tab5_ui_shell_set_module_status(module, STATUS_MEDIA_PLAYING);
+    if (xTaskCreate(media_playback_task, "tab5_media_play",
+                    MEDIA_PLAY_TASK_STACK, NULL, 5, NULL) != pdPASS) {
+        s_media_playback_started = false;
+        tab5_ui_shell_set_module_status(module, STATUS_TASK_FAILED);
+        ESP_LOGE(TAG, "Could not create media playback task");
+    }
+}
+
+static void invalidate_media_ui(const char *status)
+{
+    if (!bsp_display_lock(portMAX_DELAY)) {
+        return;
+    }
+
+    if (path_is_under_mount(s_current_picture_path,
+                            STORAGE_USB_MOUNT_POINT)) {
+        tab5_ui_shell_clear_picture();
+        tab5_picture_preview_release(&s_picture_preview);
+        memset(&s_picture_preview_image, 0, sizeof(s_picture_preview_image));
+        s_current_picture_path[0] = '\0';
+    }
+    tab5_ui_shell_set_media_items(TAB5_UI_MODULE_MUSIC, NULL, 0, false,
+                                  status);
+    tab5_ui_shell_set_media_items(TAB5_UI_MODULE_PICTURES, NULL, 0, false,
+                                  status);
+    bsp_display_unlock();
+}
+
+static void usb_storage_event(const storage_usb_event_t *event, void *context)
+{
+    (void)context;
+    if (event == NULL) {
+        return;
+    }
+
+    switch (event->type) {
+    case STORAGE_USB_EVENT_MOUNTED:
+        storage_epoch_advance();
+        invalidate_media_ui(STATUS_USB_AVAILABLE);
+        ESP_LOGI(TAG, "USB_MEDIA_AVAILABLE mount=%s",
+                 STORAGE_USB_MOUNT_POINT);
+        break;
+    case STORAGE_USB_EVENT_REMOVING:
+        storage_epoch_advance();
+        invalidate_media_ui(STATUS_USB_REMOVED);
+        ESP_LOGI(TAG, "USB_MEDIA_REMOVING mount=%s",
+                 STORAGE_USB_MOUNT_POINT);
+        break;
+    case STORAGE_USB_EVENT_REMOVED:
+        ESP_LOGI(TAG, "USB_MEDIA_REMOVED mount=%s",
+                 STORAGE_USB_MOUNT_POINT);
+        break;
+    case STORAGE_USB_EVENT_ERROR:
+        if (event->error != ESP_OK) {
+            invalidate_media_ui(STATUS_USB_FAILED);
+            ESP_LOGW(TAG, "USB storage path unavailable: %s",
+                     esp_err_to_name(event->error));
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void on_module_selected(tab5_ui_module_id_t module, bool opened,
+                               void *user_data)
+{
+    (void)user_data;
+
+    if (!opened) {
+        if (module == TAB5_UI_MODULE_VOICE_ASSISTANT) {
+            voice_page_set_active(false);
+        }
+        if (module == TAB5_UI_MODULE_VOICE_ASSISTANT &&
+            s_xiaozhi_service_requested) {
+            ESP_LOGI(TAG, "XIAOZHI_PAGE_ACTION action=exit_disconnect");
+            const esp_err_t err = tab5_xiaozhi_service_disconnect();
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "Could not stop Xiaozhi on page exit: %s",
+                         esp_err_to_name(err));
+            }
+        }
+        if (module == TAB5_UI_MODULE_MUSIC && s_media_playback_started) {
+            set_media_stop_requested(true);
+            (void)media_wav_player_request_stop();
+        }
+        return;
+    }
+
+    ESP_LOGI(TAG, "TOUCH_NAV module=%s", module_name(module));
+    tab5_ui_shell_set_touch_status(STATUS_TOUCH_RECEIVED);
+
+    if (module == TAB5_UI_MODULE_MUSIC ||
+        module == TAB5_UI_MODULE_PICTURES) {
+        queue_media_scan(module);
+        return;
+    }
+
+    if (module == TAB5_UI_MODULE_VOICE_ASSISTANT) {
+        voice_page_set_active(true);
+        if (ensure_xiaozhi_service_started() != ESP_OK ||
+            ensure_network_service_started() != ESP_OK) {
+            return;
+        }
+
+        const tab5_xiaozhi_state_t xiaozhi_state =
+            tab5_xiaozhi_service_get_state();
+        if (!xiaozhi_state_owns_voice_status(xiaozhi_state) &&
+            xiaozhi_state != TAB5_XIAOZHI_STATE_FAILED) {
+            const char *status =
+                tab5_network_service_get_state() ==
+                        TAB5_NETWORK_STATE_CONNECTED
+                    ? STATUS_XIAOZHI_WIFI_READY
+                    : STATUS_XIAOZHI_READY;
+            tab5_ui_shell_set_module_status(
+                TAB5_UI_MODULE_VOICE_ASSISTANT, status);
+        }
+        ESP_LOGI(TAG, "XIAOZHI_PAGE_ACTION action=enter_auto_connect");
+        const esp_err_t err = tab5_xiaozhi_service_connect();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Xiaozhi page auto-connect queue failed: %s",
+                     esp_err_to_name(err));
+        }
+        return;
+    }
+
+    if (module != TAB5_UI_MODULE_SETTINGS) {
+        return;
+    }
+    if (ensure_network_service_started() != ESP_OK) {
+        return;
+    }
+}
+
+void app_main(void)
+{
+    /* Reserve the small internal DMA buffers before display, USB, and Wi-Fi
+     * startup consume or fragment internal memory. The BSP error check is
+     * configured to return errors so a failed reservation remains recoverable.
+     */
+    log_audio_dma_heap("before_i2s_init");
+    const esp_err_t audio_bus_result = bsp_audio_init(NULL);
+    log_audio_dma_heap("after_i2s_init");
+    if (audio_bus_result != ESP_OK) {
+        ESP_LOGE(TAG, "Early I2S initialization failed: %s",
+                 esp_err_to_name(audio_bus_result));
+    } else {
+        ESP_LOGI(TAG, "EARLY_I2S_READY");
+    }
+
+    /* Route ordinary malloc traffic into PSRAM so internal memory remains
+     * available for hardware DMA users, including AES and SDIO. Explicitly
+     * internal allocations still use the internal heaps.
+     */
+    heap_caps_malloc_extmem_enable(0);
+    ESP_LOGI(TAG, "PSRAM_MALLOC_POLICY internal_preference_limit=0");
+    log_audio_dma_heap("after_psram_preference");
+
+    s_hardware_path_mutex = xSemaphoreCreateMutex();
+    if (s_hardware_path_mutex == NULL) {
+        ESP_LOGE(TAG, "Could not create hardware path mutex");
+    }
+
+    lv_display_t *display = bsp_display_start();
+    if (display == NULL) {
+        ESP_LOGE(TAG, "BSP display startup failed");
+        return;
+    }
+
+    if (!bsp_display_lock(1000)) {
+        ESP_LOGE(TAG, "Could not lock LVGL after BSP startup");
+        return;
+    }
+
+#if LV_USE_LOG
+    lv_log_register_print_cb(lvgl_log_to_esp_log);
+#endif
+
+    bsp_display_rotate(display, LV_DISPLAY_ROTATION_90);
+    tab5_ui_shell_create(display);
+    tab5_ui_shell_set_module_selected_callback(on_module_selected, NULL);
+    tab5_ui_shell_set_voice_action_callback(on_voice_action, NULL);
+    tab5_ui_shell_set_brightness_changed_callback(
+        on_display_brightness_changed, NULL);
+    tab5_ui_shell_set_media_event_callback(on_media_event, NULL);
+    tab5_ui_shell_set_wifi_action_callback(on_wifi_action, NULL);
+    tab5_ui_shell_set_module_status(TAB5_UI_MODULE_VOICE_ASSISTANT,
+                                    STATUS_XIAOZHI_READY);
+    tab5_ui_shell_set_module_status(TAB5_UI_MODULE_MUSIC, STATUS_AUDIO_PENDING);
+    tab5_ui_shell_set_module_status(TAB5_UI_MODULE_PICTURES, STATUS_STORAGE_PENDING);
+    tab5_ui_shell_set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                                    STATUS_CONTROL_PENDING);
+    tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
+                                    STATUS_DIAGNOSTIC_PENDING);
+
+    const lv_coord_t width = lv_display_get_horizontal_resolution(display);
+    const lv_coord_t height = lv_display_get_vertical_resolution(display);
+    bsp_display_unlock();
+
+    ESP_ERROR_CHECK(bsp_display_backlight_on());
+    ESP_LOGI(TAG, "BSP_DISPLAY_STARTED resolution=%dx%d ui_language=%s",
+             (int)width, (int)height,
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+             "zh-CN"
+#else
+             "en-US"
+#endif
+    );
+
+    const esp_err_t usb_result = storage_usb_msc_start(
+        s_hardware_path_mutex, usb_storage_event, NULL);
+    if (usb_result == ESP_OK) {
+        ESP_LOGI(TAG, "USB_STORAGE_SERVICE_STARTED mount=%s",
+                 STORAGE_USB_MOUNT_POINT);
+    } else {
+        ESP_LOGW(TAG, "USB storage service unavailable: %s",
+                 esp_err_to_name(usb_result));
+    }
+
+    s_keyboard_input_queue =
+        xQueueCreate(KEYBOARD_INPUT_QUEUE_LENGTH,
+                     sizeof(keyboard_input_event_t));
+    if (s_keyboard_input_queue == NULL) {
+        ESP_LOGE(TAG,
+                 "Could not create keyboard input queue; touchscreen keyboard remains available");
+        return;
+    }
+    if (xTaskCreate(keyboard_input_task, "tab5_kb_ui", 4096, NULL, 5,
+                    NULL) != pdPASS) {
+        vQueueDelete(s_keyboard_input_queue);
+        s_keyboard_input_queue = NULL;
+        ESP_LOGE(TAG,
+                 "Could not create keyboard input task; touchscreen keyboard remains available");
+        return;
+    }
+
+    const esp_err_t keyboard_result = tab5_keyboard_input_start(
+        on_hardware_keyboard_input, NULL);
+    if (keyboard_result != ESP_OK) {
+        ESP_LOGW(TAG,
+                 "Official Tab5 keyboard unavailable; touchscreen keyboard remains enabled");
+    }
+}

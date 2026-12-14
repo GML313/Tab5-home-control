@@ -1,0 +1,4 @@
+The tab5_ui_zh_22 and tab5_ui_zh_28 LVGL font subsets are derived from Noto Sans SC.
+Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+The subsets are licensed under the SIL Open Font License, Version 1.1; see OFL.txt.
+They were generated with lv_font_conv 1.5.3. The Noto Sans SC source font is not bundled.
