@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "network/tab5_network_probe.h"
+#include "robot/tab5_tonybot_service.h"
 #include "storage/sdcard_probe.h"
 #include "storage/usb_storage.h"
 #include "ui/shell.h"
@@ -62,6 +63,8 @@ static bool s_network_service_requested;
 static bool s_xiaozhi_service_requested;
 static bool s_voice_page_active;
 static portMUX_TYPE s_voice_page_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_robot_page_active;
+static portMUX_TYPE s_robot_page_mux = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t s_hardware_path_mutex;
 static bool s_media_scan_started;
 static bool s_media_playback_started;
@@ -157,7 +160,15 @@ static void keyboard_input_task(void *arg)
 #define STATUS_WIFI_FAILED       "Wi-Fi 操作失败"
 #define STATUS_AUDIO_PENDING      "点按设置运行诊断"
 #define STATUS_STORAGE_PENDING    "点按设置运行诊断"
-#define STATUS_CONTROL_PENDING    "屏幕亮度可调，机器控制协议待定"
+#define STATUS_ROBOT_NOT_PROBED    "机器人未探测"
+#define STATUS_ROBOT_PROBING       "正在探测机器人"
+#define STATUS_ROBOT_NOT_FOUND     "未发现机器人"
+#define STATUS_ROBOT_WIFI_REQUIRED "请先在设置中连接 Wi-Fi"
+#define STATUS_ROBOT_WAITING_WIFI  "等待 Wi-Fi 连接"
+#define STATUS_ROBOT_FOUND_FMT     "机器人 %s"
+#define STATUS_ROBOT_SENT_FMT      "已发送 A%d"
+#define STATUS_ROBOT_SEND_FAILED   "机器人发送失败"
+#define STATUS_ROBOT_SERVICE_FAILED "机器人服务启动失败"
 #define STATUS_DIAGNOSTIC_PENDING "点按开始硬件诊断"
 #define STATUS_AUDIO_RUNNING      "音频诊断中"
 #define STATUS_STORAGE_RUNNING    "存储诊断中"
@@ -207,7 +218,15 @@ static void keyboard_input_task(void *arg)
 #define STATUS_WIFI_FAILED       "WI-FI OPERATION FAILED"
 #define STATUS_AUDIO_PENDING      "TAP SETTINGS TO TEST"
 #define STATUS_STORAGE_PENDING    "TAP SETTINGS TO TEST"
-#define STATUS_CONTROL_PENDING    "DISPLAY BRIGHTNESS READY; MACHINE PROTOCOL TBD"
+#define STATUS_ROBOT_NOT_PROBED    "ROBOT NOT PROBED"
+#define STATUS_ROBOT_PROBING       "PROBING ROBOT"
+#define STATUS_ROBOT_NOT_FOUND     "ROBOT NOT FOUND"
+#define STATUS_ROBOT_WIFI_REQUIRED "CONNECT WI-FI IN SETTINGS"
+#define STATUS_ROBOT_WAITING_WIFI  "WAITING FOR WI-FI"
+#define STATUS_ROBOT_FOUND_FMT     "ROBOT %s"
+#define STATUS_ROBOT_SENT_FMT      "SENT A%d"
+#define STATUS_ROBOT_SEND_FAILED   "ROBOT SEND FAILED"
+#define STATUS_ROBOT_SERVICE_FAILED "ROBOT SERVICE START FAILED"
 #define STATUS_DIAGNOSTIC_PENDING "TAP TO START DIAGNOSTICS"
 #define STATUS_AUDIO_RUNNING      "AUDIO DIAGNOSTIC RUNNING"
 #define STATUS_STORAGE_RUNNING    "STORAGE DIAGNOSTIC RUNNING"
@@ -283,6 +302,22 @@ static bool voice_page_is_active(void)
     portENTER_CRITICAL(&s_voice_page_mux);
     active = s_voice_page_active;
     portEXIT_CRITICAL(&s_voice_page_mux);
+    return active;
+}
+
+static void robot_page_set_active(bool active)
+{
+    portENTER_CRITICAL(&s_robot_page_mux);
+    s_robot_page_active = active;
+    portEXIT_CRITICAL(&s_robot_page_mux);
+}
+
+static bool robot_page_is_active(void)
+{
+    bool active;
+    portENTER_CRITICAL(&s_robot_page_mux);
+    active = s_robot_page_active;
+    portEXIT_CRITICAL(&s_robot_page_mux);
     return active;
 }
 
@@ -609,6 +644,27 @@ static void network_service_event(const tab5_network_event_t *event,
                      esp_err_to_name(err));
         }
     }
+
+    if (robot_page_is_active()) {
+        if (event->type == TAB5_NETWORK_EVENT_GOT_IP) {
+            ESP_LOGI(TAG, "ROBOT_AUTO_PROBE reason=wifi_ready");
+            set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                              STATUS_ROBOT_PROBING);
+            const esp_err_t probe_err = tab5_tonybot_probe_async();
+            if (probe_err != ESP_OK) {
+                set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                                  STATUS_ROBOT_SEND_FAILED);
+                ESP_LOGW(TAG, "Robot auto-probe queue failed: %s",
+                         esp_err_to_name(probe_err));
+            }
+        } else if (event->type == TAB5_NETWORK_EVENT_SERVICE_READY ||
+                   event->type == TAB5_NETWORK_EVENT_DISCONNECTED ||
+                   event->type == TAB5_NETWORK_EVENT_CONNECT_FAILED ||
+                   event->type == TAB5_NETWORK_EVENT_SERVICE_FAILED) {
+            set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                              STATUS_ROBOT_WIFI_REQUIRED);
+        }
+    }
 }
 
 static esp_err_t ensure_network_service_started(void)
@@ -801,6 +857,78 @@ static void on_display_brightness_changed(int percent, void *user_data)
     const esp_err_t err = tab5_device_control_set_brightness(percent);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Could not set display brightness: %s",
+                 esp_err_to_name(err));
+    }
+}
+
+static void robot_service_event(const tab5_tonybot_event_t *event,
+                                void *user_data)
+{
+    (void)user_data;
+    if (event == NULL) {
+        return;
+    }
+
+    char status[128];
+    switch (event->type) {
+    case TAB5_TONYBOT_EVENT_PROBE_DONE:
+        if (event->error == ESP_ERR_INVALID_STATE) {
+            set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                              STATUS_ROBOT_WIFI_REQUIRED);
+        } else if (event->error != ESP_OK) {
+            set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                              STATUS_ROBOT_SEND_FAILED);
+        } else if (event->found) {
+            (void)snprintf(status, sizeof(status), STATUS_ROBOT_FOUND_FMT,
+                           event->robot_ip);
+            set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL, status);
+        } else {
+            set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                              STATUS_ROBOT_NOT_FOUND);
+        }
+        break;
+    case TAB5_TONYBOT_EVENT_ACTION_SENT:
+        (void)snprintf(status, sizeof(status), STATUS_ROBOT_SENT_FMT,
+                       event->action_id);
+        set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL, status);
+        ESP_LOGI(TAG, "ROBOT_UI_ACTION action=%d result=sent",
+                 event->action_id);
+        break;
+    case TAB5_TONYBOT_EVENT_ACTION_FAILED:
+        set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                          event->error == ESP_ERR_INVALID_STATE
+                              ? STATUS_ROBOT_WIFI_REQUIRED
+                              : STATUS_ROBOT_SEND_FAILED);
+        ESP_LOGW(TAG, "ROBOT_UI_ACTION action=%d result=failed error=%s",
+                 event->action_id, esp_err_to_name(event->error));
+        break;
+    default:
+        break;
+    }
+}
+
+static void on_robot_action(tab5_ui_robot_action_t action, int action_id,
+                            void *user_data)
+{
+    (void)user_data;
+    if (action == TAB5_UI_ROBOT_ACTION_PROBE) {
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                                        STATUS_ROBOT_PROBING);
+        const esp_err_t err = tab5_tonybot_probe_async();
+        if (err != ESP_OK) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                                            STATUS_ROBOT_SEND_FAILED);
+            ESP_LOGW(TAG, "Could not queue robot probe: %s",
+                     esp_err_to_name(err));
+        }
+        return;
+    }
+
+    const esp_err_t err = tab5_tonybot_send_action_async(action_id);
+    if (err != ESP_OK) {
+        tab5_ui_shell_set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                                        STATUS_ROBOT_SEND_FAILED);
+        ESP_LOGW(TAG, "Could not queue robot action %d: %s", action_id,
                  esp_err_to_name(err));
     }
 }
@@ -1253,6 +1381,9 @@ static void on_module_selected(tab5_ui_module_id_t module, bool opened,
         if (module == TAB5_UI_MODULE_VOICE_ASSISTANT) {
             voice_page_set_active(false);
         }
+        if (module == TAB5_UI_MODULE_DEVICE_CONTROL) {
+            robot_page_set_active(false);
+        }
         if (module == TAB5_UI_MODULE_VOICE_ASSISTANT &&
             s_xiaozhi_service_requested) {
             ESP_LOGI(TAG, "XIAOZHI_PAGE_ACTION action=exit_disconnect");
@@ -1302,6 +1433,37 @@ static void on_module_selected(tab5_ui_module_id_t module, bool opened,
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Xiaozhi page auto-connect queue failed: %s",
                      esp_err_to_name(err));
+        }
+        return;
+    }
+
+    if (module == TAB5_UI_MODULE_DEVICE_CONTROL) {
+        robot_page_set_active(true);
+        if (ensure_network_service_started() != ESP_OK) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                                            STATUS_ROBOT_WIFI_REQUIRED);
+            return;
+        }
+
+        const tab5_network_state_t network =
+            tab5_network_service_get_state();
+        if (network == TAB5_NETWORK_STATE_CONNECTED) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                                            STATUS_ROBOT_PROBING);
+            const esp_err_t err = tab5_tonybot_probe_async();
+            if (err != ESP_OK) {
+                tab5_ui_shell_set_module_status(
+                    TAB5_UI_MODULE_DEVICE_CONTROL, STATUS_ROBOT_SEND_FAILED);
+                ESP_LOGW(TAG, "Robot page probe queue failed: %s",
+                         esp_err_to_name(err));
+            }
+        } else if (network == TAB5_NETWORK_STATE_STARTING ||
+                   network == TAB5_NETWORK_STATE_CONNECTING) {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                                            STATUS_ROBOT_WAITING_WIFI);
+        } else {
+            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                                            STATUS_ROBOT_WIFI_REQUIRED);
         }
         return;
     }
@@ -1362,6 +1524,7 @@ void app_main(void)
     tab5_ui_shell_create(display);
     tab5_ui_shell_set_module_selected_callback(on_module_selected, NULL);
     tab5_ui_shell_set_voice_action_callback(on_voice_action, NULL);
+    tab5_ui_shell_set_robot_action_callback(on_robot_action, NULL);
     tab5_ui_shell_set_brightness_changed_callback(
         on_display_brightness_changed, NULL);
     tab5_ui_shell_set_media_event_callback(on_media_event, NULL);
@@ -1371,13 +1534,22 @@ void app_main(void)
     tab5_ui_shell_set_module_status(TAB5_UI_MODULE_MUSIC, STATUS_AUDIO_PENDING);
     tab5_ui_shell_set_module_status(TAB5_UI_MODULE_PICTURES, STATUS_STORAGE_PENDING);
     tab5_ui_shell_set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
-                                    STATUS_CONTROL_PENDING);
+                                    STATUS_ROBOT_NOT_PROBED);
     tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS,
                                     STATUS_DIAGNOSTIC_PENDING);
 
     const lv_coord_t width = lv_display_get_horizontal_resolution(display);
     const lv_coord_t height = lv_display_get_vertical_resolution(display);
     bsp_display_unlock();
+
+    const esp_err_t robot_start_result =
+        tab5_tonybot_service_start(robot_service_event, NULL);
+    if (robot_start_result != ESP_OK) {
+        ESP_LOGE(TAG, "Could not start robot service: %s",
+                 esp_err_to_name(robot_start_result));
+        set_module_status(TAB5_UI_MODULE_DEVICE_CONTROL,
+                          STATUS_ROBOT_SERVICE_FAILED);
+    }
 
     ESP_ERROR_CHECK(bsp_display_backlight_on());
     ESP_LOGI(TAG, "BSP_DISPLAY_STARTED resolution=%dx%d ui_language=%s",
@@ -1422,4 +1594,5 @@ void app_main(void)
         ESP_LOGW(TAG,
                  "Official Tab5 keyboard unavailable; touchscreen keyboard remains enabled");
     }
+
 }

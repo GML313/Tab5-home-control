@@ -19,6 +19,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "network/tab5_network_probe.h"
+#include "robot/tab5_tonybot_service.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -323,6 +324,175 @@ static esp_err_t brightness_tool_callback(
     return result_err;
 }
 
+static const char *robot_action_result_name(
+    tab5_tonybot_action_result_t result)
+{
+    switch (result) {
+    case TAB5_TONYBOT_ACTION_OK:
+        return "ok";
+    case TAB5_TONYBOT_ACTION_ERR:
+        return "err";
+    case TAB5_TONYBOT_ACTION_NO_REPLY:
+        return "no_reply";
+    case TAB5_TONYBOT_ACTION_NOT_READY:
+        return "not_ready";
+    case TAB5_TONYBOT_ACTION_SEND_FAILED:
+        return "send_failed";
+    case TAB5_TONYBOT_ACTION_INVALID_ARGUMENT:
+        return "invalid_argument";
+    default:
+        return "unknown";
+    }
+}
+
+static esp_err_t robot_action_tool_callback(
+    const esp_mcp_property_list_t *properties, esp_mcp_tool_result_t *result)
+{
+    if (properties == NULL || result == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const int action_id =
+        esp_mcp_property_list_get_property_int(properties, "action_id");
+    if (action_id < TAB5_TONYBOT_ACTION_MIN ||
+        action_id > TAB5_TONYBOT_ACTION_MAX) {
+        ESP_LOGW(TAG,
+                 "MCP_TOOL_INVOKED name=tab5_robot_action result=invalid_argument action=%d",
+                 action_id);
+        (void)esp_mcp_tool_result_set_is_error(result, true);
+        return esp_mcp_tool_result_add_text(
+            result, "动作组编号必须在 0 到 158 之间。");
+    }
+
+    const tab5_tonybot_action_result_t reply =
+        tab5_tonybot_send_action_and_wait(action_id,
+                                          TAB5_TONYBOT_ACK_TIMEOUT_MS);
+    const char *result_name = robot_action_result_name(reply);
+    char text[256];
+    bool is_error = false;
+    switch (reply) {
+    case TAB5_TONYBOT_ACTION_OK:
+        (void)snprintf(text, sizeof(text), "已执行动作组 %d。", action_id);
+        break;
+    case TAB5_TONYBOT_ACTION_ERR:
+        (void)snprintf(text, sizeof(text),
+                       "机器人回应 ERR：动作组 %d 不存在，或舵机板未就绪。",
+                       action_id);
+        is_error = true;
+        break;
+    case TAB5_TONYBOT_ACTION_NO_REPLY:
+        (void)snprintf(
+            text, sizeof(text),
+            "动作组 %d 已下发，但 %ums 内未收到回执；机器人可能正在执行长动作，这不一定是失败。",
+            action_id, (unsigned)TAB5_TONYBOT_ACK_TIMEOUT_MS);
+        break;
+    case TAB5_TONYBOT_ACTION_NOT_READY:
+        (void)snprintf(
+            text, sizeof(text),
+            "机器人链路未就绪：请先连接 Wi-Fi，并确认机器人已上电。");
+        is_error = true;
+        break;
+    case TAB5_TONYBOT_ACTION_SEND_FAILED:
+        (void)snprintf(text, sizeof(text), "动作组 %d 发送失败。", action_id);
+        is_error = true;
+        break;
+    case TAB5_TONYBOT_ACTION_INVALID_ARGUMENT:
+    default:
+        (void)snprintf(text, sizeof(text),
+                       "动作组编号必须在 0 到 158 之间。");
+        is_error = true;
+        break;
+    }
+
+    ESP_LOGI(TAG,
+             "MCP_TOOL_INVOKED name=tab5_robot_action action=%d result=%s",
+             action_id, result_name);
+    if (is_error) {
+        (void)esp_mcp_tool_result_set_is_error(result, true);
+    }
+
+    char structured[96];
+    (void)snprintf(structured, sizeof(structured),
+                   "{\"action_id\":%d,\"result\":\"%s\"}", action_id,
+                   result_name);
+    esp_err_t result_err =
+        esp_mcp_tool_result_set_structured_json(result, structured);
+    if (result_err != ESP_OK) {
+        ESP_LOGW(TAG,
+                 "MCP_TOOL_RESULT name=tab5_robot_action action=%d result=%s",
+                 action_id, esp_err_to_name(result_err));
+        return result_err;
+    }
+    result_err = esp_mcp_tool_result_add_text(result, text);
+    ESP_LOGI(TAG,
+             "MCP_TOOL_RESULT name=tab5_robot_action action=%d result=%s",
+             action_id, esp_err_to_name(result_err));
+    return result_err;
+}
+
+static esp_err_t robot_check_link_tool_callback(
+    const esp_mcp_property_list_t *properties, esp_mcp_tool_result_t *result)
+{
+    (void)properties;
+    if (result == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    char robot_ip[TAB5_TONYBOT_ROBOT_IP_LEN] = {0};
+    bool found = false;
+    const esp_err_t err = tab5_tonybot_probe_and_wait(
+        TAB5_TONYBOT_ACK_TIMEOUT_MS, robot_ip, sizeof(robot_ip), &found);
+
+    char structured[128];
+    char text[160];
+    bool is_error = false;
+    const char *result_name = "not_found";
+    if (err == ESP_OK && found) {
+        result_name = "found";
+        (void)snprintf(structured, sizeof(structured),
+                       "{\"connected\":true,\"robot_ip\":\"%s\"}", robot_ip);
+        (void)snprintf(text, sizeof(text), "连接正常，机器人地址 %s。",
+                       robot_ip);
+    } else if (err == ESP_ERR_INVALID_STATE) {
+        result_name = "not_ready";
+        is_error = true;
+        (void)snprintf(structured, sizeof(structured),
+                       "{\"connected\":false,\"error\":\"not_ready\"}");
+        (void)snprintf(
+            text, sizeof(text),
+            "机器人链路未就绪：请先连接 Wi-Fi，并确认机器人已上电。");
+    } else if (err != ESP_OK) {
+        result_name = "send_failed";
+        is_error = true;
+        (void)snprintf(structured, sizeof(structured),
+                       "{\"connected\":false,\"error\":\"send_failed\"}");
+        (void)snprintf(text, sizeof(text), "探测失败：机器人指令发送失败。");
+    } else {
+        (void)snprintf(structured, sizeof(structured),
+                       "{\"connected\":false}");
+        (void)snprintf(text, sizeof(text), "连接失败：机器人没有回应。");
+    }
+
+    ESP_LOGI(TAG,
+             "MCP_TOOL_INVOKED name=tab5_robot_check_link result=%s",
+             result_name);
+    if (is_error) {
+        (void)esp_mcp_tool_result_set_is_error(result, true);
+    }
+    esp_err_t result_err =
+        esp_mcp_tool_result_set_structured_json(result, structured);
+    if (result_err != ESP_OK) {
+        ESP_LOGW(TAG,
+                 "MCP_TOOL_RESULT name=tab5_robot_check_link result=%s",
+                 esp_err_to_name(result_err));
+        return result_err;
+    }
+    result_err = esp_mcp_tool_result_add_text(result, text);
+    ESP_LOGI(TAG, "MCP_TOOL_RESULT name=tab5_robot_check_link result=%s",
+             esp_err_to_name(result_err));
+    return result_err;
+}
+
 static esp_err_t add_status_tool(esp_mcp_t *engine)
 {
     esp_mcp_tool_t *tool = esp_mcp_tool_create_ex(
@@ -371,6 +541,69 @@ static esp_err_t add_brightness_tool(esp_mcp_t *engine)
     return err;
 }
 
+static esp_err_t add_robot_action_tool(esp_mcp_t *engine)
+{
+    esp_mcp_tool_t *tool = esp_mcp_tool_create_ex(
+        "tab5_robot_action", "Control Tonybot robot",
+        "控制 Tonybot 人形机器人执行动作组，参数 action_id 是动作组编号。"
+        "站立行走：0 立正、19 快速立正、18 前进过渡、21 前进一步、22 后退、"
+        "23 左转原地、24 右转原地、34 左转前进、35 右转前进、31 下蹲前进、49 原地踏步。"
+        "身体运动：7 俯卧撑、8 仰卧起坐、16 下蹲、30 下蹲立正、17 大鹏展翅、"
+        "50 扭腰、62 捶胸、11 左侧滑、12 右侧滑、15 开怀大笑、26 抱娃娃、"
+        "27 伸右手、28 双手前撑、29 双手后撑、48 介绍动作。"
+        "打招呼：9 挥手、10 鞠躬。"
+        "格斗踢球：55 左脚射门、56 右脚射门、51 左侧踢、52 右侧踢、"
+        "57 左勾拳、58 右勾拳、53 左弯勾拳、54 右弯勾拳、59 前进拳击、"
+        "60 下蹲拳、61 咏春拳。"
+        "倒地起立：101 后倒站立、102 前倒站立。"
+        "抓取：78 抓取、79 放下、80 抓着前进、81 抓着走。"
+        "体操：103 体操。"
+        "舞蹈：150 街舞、151 江南Style、152 小苹果、153 La Song、154 倍儿爽、"
+        "155 Fantastic Baby、156 超级冠军、157 青春修炼手册、158 爱出发。"
+        "用户只说跳舞没指定哪支时用 150。只支持以上编号，其他编号没有动作文件。",
+        robot_action_tool_callback);
+    if (tool == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_mcp_property_t *action_id =
+        esp_mcp_property_create_with_int_and_range(
+            "action_id", TAB5_TONYBOT_ACTION_DEFAULT,
+            TAB5_TONYBOT_ACTION_MIN, TAB5_TONYBOT_ACTION_MAX);
+    if (action_id == NULL) {
+        (void)esp_mcp_tool_destroy(tool);
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t err = esp_mcp_tool_add_property(tool, action_id);
+    if (err != ESP_OK) {
+        (void)esp_mcp_property_destroy(action_id);
+        (void)esp_mcp_tool_destroy(tool);
+        return err;
+    }
+    err = esp_mcp_add_tool(engine, tool);
+    if (err != ESP_OK) {
+        (void)esp_mcp_tool_destroy(tool);
+    }
+    return err;
+}
+
+static esp_err_t add_robot_check_link_tool(esp_mcp_t *engine)
+{
+    esp_mcp_tool_t *tool = esp_mcp_tool_create_ex(
+        "tab5_robot_check_link", "Check Tonybot robot link",
+        "检查与 Tonybot 机器人的网络连接。用户问机器人连上了吗、能不能连上机器人时调用。",
+        robot_check_link_tool_callback);
+    if (tool == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    const esp_err_t err = esp_mcp_add_tool(engine, tool);
+    if (err != ESP_OK) {
+        (void)esp_mcp_tool_destroy(tool);
+    }
+    return err;
+}
+
 static esp_err_t create_mcp_engine(esp_mcp_t **engine_out)
 {
     if (engine_out == NULL) {
@@ -390,6 +623,12 @@ static esp_err_t create_mcp_engine(esp_mcp_t **engine_out)
     }
     if (err == ESP_OK) {
         err = add_brightness_tool(engine);
+    }
+    if (err == ESP_OK) {
+        err = add_robot_action_tool(engine);
+    }
+    if (err == ESP_OK) {
+        err = add_robot_check_link_tool(engine);
     }
     if (err != ESP_OK) {
         (void)esp_mcp_destroy(engine);
@@ -933,7 +1172,7 @@ static void process_connect(void)
         return;
     }
     s_chat_started = true;
-    ESP_LOGI(TAG, "MCP_ENGINE_READY tools=2 transport=%s",
+    ESP_LOGI(TAG, "MCP_ENGINE_READY tools=4 transport=%s",
              has_mqtt ? "mqtt" : has_websocket ? "websocket" : "unconfigured");
 }
 

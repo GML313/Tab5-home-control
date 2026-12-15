@@ -24,6 +24,9 @@
 /* Board traces measured about 7.5 KiB in CELT decode and 21.6 KiB in encode. */
 #define AUDIO_PLAY_TASK_STACK_SIZE  12288U
 #define AUDIO_CAPTURE_TASK_STACK_SIZE 32768U
+/* Both audio tasks run with PSRAM stacks so the internal DMA heap keeps
+ * enough headroom for ESP-Hosted, TLS and AES descriptors. */
+#define AUDIO_PLAY_TASK_STACK_CAPS (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 #define AUDIO_CAPTURE_TASK_STACK_CAPS (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 #define AUDIO_CAPTURE_TASK_PRIORITY 7U
 #define AUDIO_PLAY_TASK_PRIORITY    6U
@@ -419,7 +422,7 @@ static void playback_task(void *arg)
     }
 
     xSemaphoreGive(s_playback_done);
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
 }
 
 esp_err_t tab5_xiaozhi_audio_prepare(
@@ -714,9 +717,10 @@ esp_err_t tab5_xiaozhi_audio_start_listening(
              (unsigned)heap_caps_get_free_size(psram_caps),
              (unsigned)heap_caps_get_largest_free_block(psram_caps));
 
-    if (xTaskCreate(playback_task, "tab5_xz_play", AUDIO_PLAY_TASK_STACK_SIZE,
-                    NULL, AUDIO_PLAY_TASK_PRIORITY,
-                    &s_playback_task) != pdPASS) {
+    if (xTaskCreateWithCaps(playback_task, "tab5_xz_play",
+                            AUDIO_PLAY_TASK_STACK_SIZE, NULL,
+                            AUDIO_PLAY_TASK_PRIORITY, &s_playback_task,
+                            AUDIO_PLAY_TASK_STACK_CAPS) != pdPASS) {
         state_set(&s_session_active, false);
         state_set(&s_listening, false);
         close_devices();
@@ -749,6 +753,10 @@ esp_err_t tab5_xiaozhi_audio_start_listening(
     ESP_LOGI(TAG, "CAPTURE_STACK_ALLOCATED start=%p external=%d",
              (void *)capture_stack_start,
              esp_ptr_external_ram(capture_stack_start));
+    StackType_t *playback_stack_start = xTaskGetStackStart(s_playback_task);
+    ESP_LOGI(TAG, "PLAYBACK_STACK_ALLOCATED start=%p external=%d",
+             (void *)playback_stack_start,
+             esp_ptr_external_ram(playback_stack_start));
 
     ESP_LOGI(TAG, "AUDIO_SESSION_STARTED rate=%lu duration_ms=%d volume=%d",
              (unsigned long)s_sample_rate, s_frame_duration_ms,

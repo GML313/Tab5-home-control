@@ -28,6 +28,15 @@ typedef enum {
 
 typedef void (*tab5_ui_voice_action_cb_t)(tab5_ui_voice_action_t action,
                                            void *user_data);
+
+typedef enum {
+    TAB5_UI_ROBOT_ACTION_SEND = 0,
+    TAB5_UI_ROBOT_ACTION_PROBE,
+} tab5_ui_robot_action_t;
+
+typedef void (*tab5_ui_robot_action_cb_t)(tab5_ui_robot_action_t action,
+                                          int action_id,
+                                          void *user_data);
 typedef void (*tab5_ui_brightness_changed_cb_t)(int percent,
                                                  void *user_data);
 
@@ -91,11 +100,15 @@ void tab5_ui_shell_set_module_selected_callback(
 void tab5_ui_shell_set_voice_action_callback(
     tab5_ui_voice_action_cb_t callback, void *user_data);
 
-/** Register local LCD brightness changes from the Device Control page. */
+/** Register actions from the Device Control robot page. */
+void tab5_ui_shell_set_robot_action_callback(
+    tab5_ui_robot_action_cb_t callback, void *user_data);
+
+/** Register local LCD brightness changes from the Settings page. */
 void tab5_ui_shell_set_brightness_changed_callback(
     tab5_ui_brightness_changed_cb_t callback, void *user_data);
 
-/** Synchronize the local brightness slider and label while holding the LVGL lock. */
+/** Synchronize the Settings brightness slider and label while holding the LVGL lock. */
 void tab5_ui_shell_set_display_brightness(int percent);
 
 /** Register media-page events. Call while holding the BSP LVGL lock. */

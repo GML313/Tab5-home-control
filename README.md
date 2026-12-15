@@ -1,6 +1,6 @@
 # Tab5 Native HMI
 
-Native ESP-IDF application for the M5Stack Tab5, using Espressif's Tab5 BSP and LVGL. This project was started as a clean base rather than adapting the previous Brookesia application.
+Native ESP-IDF application for the M5Stack Tab5, built on Espressif's Tab5 BSP and LVGL. This project was started as a clean base rather than adapting the previous Brookesia application.
 
 ## Platform
 
@@ -14,38 +14,118 @@ Native ESP-IDF application for the M5Stack Tab5, using Espressif's Tab5 BSP and 
 
 ## Application shell
 
-The home page has five touchable entries: Xiaozhi voice assistant, music, pictures, device control, and settings. Each entry opens its own page with a return button. The Settings page starts the one-shot hardware diagnostic task. Music and Pictures scan the root of mounted SD and USB-A volumes asynchronously. Music lists WAV, OGG, and Opus files with a visible Play button; Pictures lists JPEG files with a visible Preview button.
+The home page has five touchable entries: Xiaozhi voice assistant, music, pictures, device control, and settings. Each entry opens its own page with a return button.
 
-Opening the Xiaozhi page starts hands-free conversation; leaving it disconnects. The Reactivate button gives a persistent acknowledgement when Xiaozhi is already listening or a connection attempt is underway, and queues a fresh connection only from an inactive state.
+- **Xiaozhi**: opening the page starts hands-free conversation; leaving it disconnects. The Reactivate button gives a persistent acknowledgement when a connection attempt is already active, and queues a new attempt only from an inactive state.
+- **Device control**: Tonybot robot remote with a direction pad, stop, probe, and 12 action presets. Display brightness has moved out of this page.
+- **Settings**: Wi-Fi setup, the display-brightness slider, and the one-shot audio/SD diagnostic action.
+- **Music / Pictures**: scan the root of mounted SD and USB-A volumes asynchronously. Music lists WAV, OGG, and Opus files with a Play button; Pictures lists baseline JPEG files with a Preview button.
 
-Chinese text is built into two LVGL subset fonts at 22 px and 28 px. The font generator is `tools/generate_ui_fonts.ps1`; it uses Noto Sans SC and emits uncompressed 4 bpp bitmaps to match this project's LVGL configuration. The generator includes CJK/full-width characters found in application C/H sources, including the `输` glyph used by Wi-Fi password feedback and the `定` glyph used by Device Control. Media filenames are checked against the subset font; unsupported code points are displayed as `?` to avoid missing-glyph boxes. Font attribution and the OFL license are in `main/fonts/NOTICE.txt` and `main/fonts/OFL.txt`. The `输` glyph exists in both generated fonts, but its rendering in the Wi-Fi status text still needs a final on-device check.
+Chinese text is built into two LVGL subset fonts at 22 px and 28 px. The font generator is `tools/generate_ui_fonts.ps1`; it uses Noto Sans SC and emits uncompressed 4 bpp bitmaps to match this project's LVGL configuration. The generator includes CJK/full-width characters found in application C/H sources, including the robot labels, the `输` glyph used by Wi-Fi password feedback, and the `定` glyph used by Device Control. Media filenames are checked against the subset font; unsupported code points are displayed as `?`. Font attribution and the OFL license are in `main/fonts/NOTICE.txt` and `main/fonts/OFL.txt`.
 
-WAV playback accepts RIFF/WAVE PCM, 48 kHz, mono, signed 16-bit audio. OGG playback uses Espressif's simple decoder with Vorbis and Opus enabled; decoded output must be 16-bit PCM with one or two channels. Playback is streamed from the mounted volume, and the user confirmed OGG audio output on the Tab5. The default codec volume is 50; the earlier 440 Hz diagnostic used volume 25 and the user reported it sounded very quiet. JPEG viewing uses LVGL's Tiny JPEG decoder and the stdio filesystem driver mapped to the mounted VFS. The user confirmed a full JPEG preview from USB. Tiny JPEG supports baseline JPEG only; progressive JPEG files are not supported.
+WAV playback accepts RIFF/WAVE PCM, 48 kHz, mono, signed 16-bit audio. OGG playback uses Espressif's simple decoder with Vorbis and Opus enabled; decoded output must be 16-bit PCM with one or two channels. Playback is streamed from the mounted volume and OGG output has been confirmed on the Tab5. JPEG viewing uses LVGL's Tiny JPEG decoder and the stdio filesystem driver mapped to the mounted VFS; a full JPEG preview from USB has been confirmed. Tiny JPEG supports baseline JPEG only.
 
-## Hardware-path status
+## Recent changes (2026-12-15)
+
+- Added Tonybot robot control in **Device Control**, backed by a single UDP sender module under `main/robot/`.
+- Moved display brightness from Device Control to **Settings**; the existing `tab5_set_display_brightness` MCP tool still updates it.
+- Registered two robot MCP tools, `tab5_robot_action` and `tab5_robot_check_link`, in the native Xiaozhi MCP engine.
+- Fixed Xiaozhi `ESP_ERR_HTTP_CONNECT` on this board by adding a host-side SDIO staging compatibility layer for the old C6 coprocessor firmware.
+- Reduced internal-RAM pressure so the robot feature and Xiaozhi can coexist: shared robot button contexts, short-lived robot helper tasks that close their socket after every operation, and audio capture/playback task stacks in PSRAM.
+- Final user validation passed on the final image: full spoken Xiaozhi round trip and TTS playback, voice robot commands, voice brightness changes, and the Device Control robot buttons after the service/memory refactor.
+
+## Robot control (Tonybot over Wi-Fi)
+
+The robot side exposes a small UDP protocol on port 5005:
+
+- `P` discovers the robot; it replies `TONYBOT|<robot-ip>`.
+- `A<number>` runs action group 0-158 and replies `OK` or `ERR`.
+
+All robot socket creation, packet construction, probing, and reply handling live in `main/robot/tab5_tonybot_service.c/.h`. Both the touch UI and the Xiaozhi MCP tools call this module; no other file sends robot commands. The robot-side script is not changed by this repository and is expected to implement the protocol above.
+
+### Touch interface
+
+The Device Control page contains:
+
+- Status line and a **probe** button at the top; the page auto-probes when it opens with Wi-Fi connected, and again if Wi-Fi obtains an IP while the page stays open.
+- Direction pad: forward `21`, back `22`, turn left `34`, turn right `35`; stop `19`.
+- Action presets: wave `9`, bow `10`, push-up `7`, squat `16`, waist twist `50`, street dance `150`, spread wings `17`, left hook `57`, left-foot kick `55`, sit-up `8`, march in place `49`, gymnastics `103`.
+
+Touch actions are sent asynchronously and do not wait for a reply. All helper tasks use PSRAM stacks and short lifetimes; the UDP socket is closed after each operation. The service only sends when Wi-Fi reports connected.
+
+### Xiaozhi MCP tools
+
+The native MCP engine registers four tools:
+
+- `tab5_get_device_status` — Wi-Fi state and display brightness.
+- `tab5_set_display_brightness` — backlight percentage from 10 to 100.
+- `tab5_robot_action` — action id 0-158; waits up to 800 ms for `OK`/`ERR`. A missing reply is reported as a long-running action rather than a hard failure.
+- `tab5_robot_check_link` — probes the robot and returns its IP or a failure reason.
+
+The robot tool descriptions carry the validated action-group names (walking, body moves, greetings, combat/kicks, dances 150-158). The MCP engine logs `MCP_ENGINE_READY tools=4 transport=...` when it is started.
+
+### Constraints
+
+- The robot runs one action group at a time and only answers after the action finishes. **Stop is queued behind the current action; it is not an immediate emergency stop.** Making it preemptive requires a robot-side firmware change.
+- The robot does not answer `P` while it is executing a long action; action buttons do not depend on a successful probe.
+- The robot protocol has no authentication or encryption. Keep the Tab5 and robot on a trusted local network.
+- Voice control is available only while the Xiaozhi page holds its connection; leaving the page disconnects it. It is not kept alive in the background on the Device Control page.
+
+## Hardware-path and integration status
 
 | Path | Current result |
 | --- | --- |
 | Display and rotation | Initialized at 1280 x 720 landscape. |
-| Touch | Earlier on-device checks recorded navigation to all five modules. The latest boot revalidated shell startup; the user confirmed Xiaozhi title/status glyphs and media-page controls in prior runs. |
-| Audio | The user confirmed a successful Xiaozhi round trip and automatic multi-turn conversation. Serial logs show successful Opus decode/speaker writes, 64 frames, and zero decode/write errors. The 12 KiB playback task retained a 2,136-byte high-water mark after decode. One earlier burst filled the 8-packet receive queue and dropped one packet; repeated, longer playback is still needed to measure queue and stack margin. |
-| SD storage | SDMMC mount and file browsing have not been verified because no microSD card was available for the latest check. Formatting is disabled; no card data is written by the probe. |
-| Network | ESP-Hosted initialized the onboard ESP32-C6 and scanned 18 APs; saved Wi-Fi credentials also connected successfully in the latest voice test. The C6 reports firmware version `0.0.0` against host `3.1.0` and emits a version-mismatch warning, but the scan succeeded in compatible streaming mode. C6 firmware was not flashed. |
-| Keyboard and Wi-Fi setup | The official Tab5 70-key keyboard and the LVGL on-screen keyboard are implemented and have appeared on device. The user reports special editing keys such as Delete work; exact Backspace/Delete behavior and final password-entry flow still need a focused confirmation. The `输` glyph in Wi-Fi password feedback also needs a final visual check. Serial traces record edit actions and counts without logging text or credentials. |
-| Music and pictures | USB root scanning, WAV playback, OGG/Opus decoding, and JPEG preview are wired. The user confirmed OGG playback produces sound and a JPEG preview displays fully from USB. SD was not inserted during those checks. WAV is limited to 48 kHz mono PCM/16-bit; OGG output is limited to 16-bit mono/stereo; JPEG preview is baseline-only. |
-| Xiaozhi MCP and machine control | Native Xiaozhi transport and two MCP tools initialize. The user confirmed an MCP brightness adjustment; serial logs recorded two MCP tool calls. Reactivate feedback persists without replacing an active conversation, and COM4 logs plus user confirmation show automatic listening resumes after TTS. One later listen window ended with `ESP_ERR_TIMEOUT (udp_probe_timeout)` after successful earlier UDP RTT probes; its cause remains under investigation. External machine-control protocol remains unspecified. |
+| Touch | Navigation to all five modules and the Device Control controls were confirmed by the user during this development cycle. |
+| Audio / Xiaozhi voice | Capture and playback task stacks live in PSRAM. Automatic runs reached `LISTENING` with both stacks external; the user confirmed a full spoken round trip and TTS playback on the final image. |
+| SD storage | SDMMC mount and browsing are not yet verified with a microSD card. The probe never formats a card. |
+| Network | ESP-Hosted 3.1.0 with C6 firmware 0.0.0. Saved Wi-Fi credentials connect. The host-side SDIO compatibility shim lets HTTPS bootstrap and MQTT complete; upgrading the C6 firmware is still recommended. |
+| Keyboard and Wi-Fi setup | The official 70-key Tab5 keyboard and the LVGL on-screen keyboard are implemented and in use. Exact editing-key behavior and the Wi-Fi `输` glyph still deserve a visual check. |
+| Music and pictures | USB root scanning, WAV/OGG/Opus playback, and JPEG preview are wired. OGG playback and JPEG preview were user-confirmed. WAV is limited to 48 kHz mono 16-bit PCM; OGG output is limited to 16-bit mono/stereo; JPEG is baseline-only. |
+| Display brightness | The Settings slider and the Xiaozhi MCP brightness tool were user-confirmed. MCP changes update the Settings slider. |
+| Robot control (touch) | Robot buttons, direction pad, stop, and action presets were confirmed by the user, including after the final service/memory refactor. |
+| Xiaozhi MCP | Four tools initialize and the native transport reaches MQTT and the audio channel. The user confirmed voice robot commands and voice brightness control on the final image. |
+
+## Xiaozhi connection fix
+
+`ESP_ERR_HTTP_CONNECT` on this board was reproduced with serial evidence:
+
+```text
+SDIO RX read (2048 bytes) exceeds staging target (1536 bytes)
+rx_get_buffer(1687) failed; skipping read
+HTTP_BOOTSTRAP_FAILED result=ESP_ERR_HTTP_CONNECT
+```
+
+ESP-Hosted 3.1.0 sizes its SDIO receive staging buffers once from the coprocessor initialization data. The old C6 firmware on this board (`0.0.0`) does not advertise its SDIO mode and sends multi-frame reads larger than one 1536-byte frame; the host rejects those reads and the TLS handshake stalls. `main/network/sdio_rx_compat.c` wraps `eh_host_bus_sdio_set_rx_staging_target` at link time and skips a one-frame target, restoring on-demand buffer growth. `main/CMakeLists.txt` adds the matching linker flags. This follows the workaround validated on an M5Stack Tab5 in ESPHome's `esp32_hosted` component.
+
+After the fix, HTTPS bootstrap, MCP engine creation (`tools=4`), MQTT connection, and the audio channel reached `LISTENING` in repeated automated runs. The remaining memory headroom was improved by:
+
+- moving robot button contexts out of every page into one shared shell array;
+- replacing the robot persistent worker/queue with short-lived PSRAM-stack helpers and per-operation socket close;
+- moving both the capture and playback audio task stacks to PSRAM.
+
+The workaround can be removed after the C6 firmware is upgraded to a release that reports its SDIO mode (ESP-Hosted 2.12.0 or later; ideally the matching host release).
+
+## Validation (2026-12-15)
+
+- The image on the board is the final local build: 3,030,784 bytes, SHA-256 `AD9865E21399496D36A375B836199C6C014D736DA34593AB27A48A47ADE12E62`. Only the P4 application was written to `ota_0` at `0x20000`; esptool `verify-flash` matched.
+- Boot log confirms `ROBOT_PAGE_LAYOUT actions=12 ...`, `ROBOT_SERVICE_READY target=255.255.255.255:5005`, display initialization at 1280 x 720, and keyboard initialization.
+- Automated connection runs (temporary diagnostic build using the same feature code, removed before the final build) reached `BOOTSTRAP_CONFIG`, `MCP_ENGINE_READY tools=4`, MQTT connection, and `SERVICE_STATE state=9` (listening) with capture/playback stacks reported as external.
+- User-confirmed on the final image: full spoken Xiaozhi conversation with TTS playback, voice robot commands, voice brightness control, and the Device Control robot buttons after the final service/memory refactor.
+- User-confirmed during development: Settings brightness slider, Device Control robot actions, OGG playback, and JPEG preview.
+- Detailed historical build and serial records through 2026-12-14 remain in `docs/BUILD_ENVIRONMENT.md`; that document is a running engineering log and predates the robot and voice-compatibility work described here.
 
 ## Open work
 
-- Verify SDMMC mount, media scan, and file reads when a FAT32 microSD card is available; do not format the card.
-- Capture another `udp_probe_timeout` with the current diagnostic image to determine why an intermittent Xiaozhi UDP probe loses its reply. Multi-turn conversation has already worked in user testing.
-- Repeat longer and back-to-back Xiaozhi replies to measure playback stack margin and investigate the one observed receive-queue overflow.
-- Confirm Wi-Fi `输` glyph rendering and the exact Backspace/Delete/password-entry behavior on both keyboards.
-- Define the external machine-control interface and protocol before implementing that integration. Current device control covers Tab5 display brightness through the local UI and Xiaozhi MCP.
+- Upgrade the ESP32-C6 coprocessor firmware to a release compatible with ESP-Hosted 3.1.0, then remove `main/network/sdio_rx_compat.c` and its linker flags.
+- Verify SDMMC mount, media scanning, and file reads when a FAT32 microSD card is available; do not format the card.
+- Repeat longer and back-to-back Xiaozhi replies to measure playback queue and stack margins; earlier work noted one receive-queue overflow and an intermittent `udp_probe_timeout`.
+- Confirm the Wi-Fi `输` glyph rendering and exact Backspace/Delete/password-entry behavior on both keyboards.
+- Robot-side future work: preemptive stop, optional command authentication, and, if multiple robots are used, robot selection.
 
 ## Security note
 
-Wi-Fi credentials are stored in NVS only when the user chooses to remember them. The checked-in defaults do not enable NVS encryption or flash encryption, so remembered credentials are not protected at rest by this project configuration. No Wi-Fi passwords, activation codes, or generated firmware images belong in Git.
+Wi-Fi credentials are stored in NVS only when the user chooses to remember them. The checked-in defaults do not enable NVS encryption or flash encryption, so remembered credentials are not protected at rest by this configuration. No Wi-Fi passwords, activation codes, or generated firmware images belong in Git. The robot UDP protocol is unauthenticated and should remain on a trusted local network.
 
 ## Flash layout and board writes
 
@@ -61,23 +141,19 @@ Wi-Fi credentials are stored in NVS only when the user chooses to remember them.
 | `storage` (SPIFFS) | 3.8125 MiB | Small local assets and settings |
 | `coredump` | 64 KiB | Reserved for crash diagnostics |
 
-An earlier write left both OTA slots non-bootable. Recovery rebuilt this project and wrote only the P4 application image to `ota_0` at `0x20000`; esptool verified its hash. The recovery write did not include the partition table, NVS, `ota_1`, storage, coredump, or ESP32-C6 firmware. OTA update and rollback behavior is not implemented. The SPIFFS partition is not mounted; large media files are intended for SD storage.
-
-## Latest validation (2026-12-14)
-
-- The last image flashed and checked on the board is the ESP-IDF 6.1.1 diagnostic image, 2,894,592 bytes (`0x2c2b00`), SHA-256 `412CFF4626D618DEBAAB7CCF6614D615F64962740DC692B53F15220F34673EAB`. Esptool wrote and verified only the P4 app at `0x20000`; the partition table, NVS, alternate OTA slot, storage, and ESP32-C6 firmware were preserved. The added `CHAT_UDP_HEALTH` log is diagnostic only and does not change probe behavior.
-- The latest local build is newer than the flashed image and has **not** been flashed: app BIN 2,891,440 bytes (`0x2c1eb0`), SHA-256 `F13B09170EE7F7CEBD39996AD986A2ABC4BCAD6F115987ABF65D45837EDCAE40`; ELF 26,873,760 bytes, SHA-256 `598E33DC14D6F5906CF2EAA7505489FFAB536F225D42C8F75E38AD0E551DB08A`. Both are local build outputs and are excluded from Git.
-- The UI remains confirmed at 1280×720 landscape with Simplified Chinese. USB media browsing, OGG playback, and full JPEG preview have been confirmed by the user. SD-card behavior remains unverified because no card was inserted.
-- A successful Xiaozhi turn confirmed spoken input, server response, incoming Opus decode, and audible speaker playback. Serial logs show 64 playback frames with zero decode or write errors. The 12 KiB internal playback stack had 2,136 bytes high-water remaining after decode. The latest test also confirmed TTS-to-auto-listen recovery, successful new capture/Opus send, and UDP RTTs of about 57 ms and 110 ms; no UDP timeout occurred, so the new timeout snapshot has not yet been exercised.
-- Wi-Fi scanning previously found 18 APs, and saved credentials connected for the successful Xiaozhi test. The official keyboard and on-screen keyboard are implemented, but exact editing-key behavior and visible rendering of the Wi-Fi `输` glyph still need confirmation.
-- The user confirmed MCP brightness control and automatic continuous conversation across multiple turns; serial logs recorded two MCP tool calls. External machine-control protocol is still unspecified. See [`docs/BUILD_ENVIRONMENT.md`](docs/BUILD_ENVIRONMENT.md) for the detailed build, serial, and diagnostic record.
-
-### Xiaozhi follow-up (2026-12-14)
-
-- Earlier listening attempts crashed due to task stack exhaustion. Capture now uses a 32 KiB PSRAM stack; playback uses a 12 KiB internal stack. The current image completed a full response without rebooting, resolving the immediate crash and playback failure in tested turns. Automatic multi-turn conversation was later confirmed; extended stress playback remains a reliability check.
-- The previous low microphone-level capture is inconclusive because it was not confirmed that the user spoke clearly during that run. Microphone gain stays at 12 dB pending a controlled capture if low recognition or level readings recur.
-- The user exercised the MCP brightness setter successfully. The external machine interface/protocol remains unspecified and untested.
+During this development cycle the P4 application was written only to `ota_0` at `0x20000`; the partition table, NVS, `ota_1`, storage, coredump, and ESP32-C6 firmware were not rewritten. OTA update and rollback are not implemented. The SPIFFS partition is not mounted; large media files are intended for SD storage.
 
 ## Build
 
-Use ESP-IDF 6.1.1 with the locked component set. On the current Windows development machine, first dot-source [`tools/idf-env.ps1`](tools/idf-env.ps1), then follow [`docs/BUILD_ENVIRONMENT.md`](docs/BUILD_ENVIRONMENT.md) for configure/build commands and environment notes. To regenerate fonts, run `tools/generate_ui_fonts.ps1` with Noto Sans SC available at `%WINDIR%\Fonts\NotoSansSC-VF.ttf` or set `TAB5_FONT_PATH` to the font file.
+Use ESP-IDF 6.1.1 with the locked component set. On the current workstation the EIM installation lives at `D:\ESP\.espressif\v6.1.1` and is activated by its PowerShell profile:
+
+```powershell
+Set-ExecutionPolicy -Scope Process ExecutionPolicy Bypass -Force
+. 'C:\Espressif\tools\Microsoft.v6.1.1.PowerShell_profile.ps1'
+idf.py -C . -B build_bsp_smoke -DIDF_TARGET=esp32p4 reconfigure
+cmake --build build_bsp_smoke --parallel 8
+```
+
+The checked-in `tools/idf-env.ps1` is kept from the original Windows setup and expects `C:\esp\v6.1.1` and `C:\Espressif`; it was not used for the builds recorded here. The detailed environment notes and earlier build commands remain in `docs/BUILD_ENVIRONMENT.md`.
+
+Generated font files are committed. To regenerate them, run `tools/generate_ui_fonts.ps1` with Noto Sans SC at `%WINDIR%\Fonts\NotoSansSC-VF.ttf` (or set `TAB5_FONT_PATH`). The generator uses `npx` with `lv_font_conv@1.5.3`; on this workstation `npx` was unavailable, so the current fonts were generated through `pnpm dlx lv_font_conv@1.5.3` instead.

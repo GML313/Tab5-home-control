@@ -22,6 +22,7 @@ LV_FONT_DECLARE(tab5_ui_zh_22);
 #define TAB5_UI_WIFI_BUTTON_COUNT 6
 #define TAB5_UI_WIFI_SSID_MAX_LEN 32
 #define TAB5_UI_VOICE_BUTTON_COUNT 4
+#define TAB5_UI_ROBOT_BUTTON_COUNT 18
 
 #if CONFIG_TAB5_HMI_LANG_ZH_CN
 #define TAB5_UI_HOME_HEADING "TAB5 控制"
@@ -70,6 +71,12 @@ typedef struct {
     tab5_ui_voice_action_t action;
 } tab5_ui_voice_action_context_t;
 
+typedef struct {
+    tab5_ui_page_t *page;
+    tab5_ui_robot_action_t action;
+    int action_id;
+} tab5_ui_robot_action_context_t;
+
 struct tab5_ui_page {
     tab5_ui_shell_state_t *shell;
     lv_obj_t *view;
@@ -111,10 +118,14 @@ struct tab5_ui_shell_state {
     lv_obj_t *touch_status_label;
     lv_obj_t *touch_status_dot;
     tab5_ui_page_t pages[TAB5_UI_MODULE_COUNT];
+    tab5_ui_robot_action_context_t
+        robot_action_contexts[TAB5_UI_ROBOT_BUTTON_COUNT];
     tab5_ui_module_selected_cb_t module_selected_cb;
     void *module_selected_user_data;
     tab5_ui_voice_action_cb_t voice_action_cb;
     void *voice_action_user_data;
+    tab5_ui_robot_action_cb_t robot_action_cb;
+    void *robot_action_user_data;
     tab5_ui_brightness_changed_cb_t brightness_changed_cb;
     void *brightness_changed_user_data;
     tab5_ui_media_event_cb_t media_event_cb;
@@ -427,6 +438,21 @@ static void dispatch_voice_action(lv_event_t *event)
     }
 }
 
+static void dispatch_robot_action(lv_event_t *event)
+{
+    tab5_ui_robot_action_context_t *context = lv_event_get_user_data(event);
+    if (context == NULL || context->page == NULL ||
+        context->page->shell == NULL) {
+        return;
+    }
+
+    tab5_ui_shell_state_t *shell = context->page->shell;
+    if (shell->robot_action_cb != NULL) {
+        shell->robot_action_cb(context->action, context->action_id,
+                               shell->robot_action_user_data);
+    }
+}
+
 static void dispatch_brightness_changed(lv_event_t *event)
 {
     tab5_ui_page_t *page = lv_event_get_user_data(event);
@@ -506,52 +532,153 @@ static void create_voice_page_content(tab5_ui_page_t *page, lv_obj_t *parent,
         stop_text, page, 2, TAB5_UI_VOICE_ACTION_STOP_LISTENING);
 }
 
+typedef struct {
+    int action_id;
+    const char *label;
+} tab5_ui_robot_action_preset_t;
+
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+static const tab5_ui_robot_action_preset_t s_robot_action_presets[] = {
+    {9, "挥手"},      {10, "鞠躬"},     {7, "俯卧撑"},
+    {16, "下蹲"},     {50, "扭腰"},     {150, "街舞"},
+    {17, "大鹏展翅"}, {57, "左勾拳"},   {55, "左脚射门"},
+    {8, "仰卧起坐"},  {49, "原地踏步"}, {103, "体操"},
+};
+#else
+static const tab5_ui_robot_action_preset_t s_robot_action_presets[] = {
+    {9, "Wave"},   {10, "Bow"},    {7, "Pushup"},
+    {16, "Squat"}, {50, "Twist"},  {150, "Dance"},
+    {17, "Stretch"}, {57, "Punch"}, {55, "Kick"},
+    {8, "Situp"},  {49, "March"},  {103, "Gym"},
+};
+#endif
+
+static lv_obj_t *create_robot_button(
+    lv_obj_t *parent, lv_coord_t x, lv_coord_t y, lv_coord_t width,
+    lv_coord_t height, const char *text, tab5_ui_page_t *page,
+    size_t slot, tab5_ui_robot_action_t action, int action_id,
+    uint32_t background_hex, uint32_t border_hex)
+{
+    lv_obj_t *button = create_panel(parent, x, y, width, height,
+                                    background_hex, border_hex, 16);
+    lv_obj_set_clickable(button, true);
+    lv_obj_set_style_bg_color(button, lv_color_hex(0x263A52),
+                              LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(button, lv_color_hex(page->accent_hex),
+                                  LV_PART_MAIN | LV_STATE_PRESSED);
+
+    tab5_ui_robot_action_context_t *context =
+        &page->shell->robot_action_contexts[slot];
+    context->page = page;
+    context->action = action;
+    context->action_id = action_id;
+    lv_obj_add_event_cb(button, dispatch_robot_action, LV_EVENT_CLICKED,
+                        context);
+
+    lv_obj_t *label = create_label(button, text, &tab5_ui_zh_22,
+                                   lv_color_hex(0xE2E8F0));
+    lv_obj_center(label);
+    return button;
+}
+
 static void create_device_control_content(tab5_ui_page_t *page,
                                           lv_obj_t *parent,
                                           lv_coord_t width,
                                           lv_coord_t height)
 {
+    (void)height;
 #if CONFIG_TAB5_HMI_LANG_ZH_CN
-    const char *title_text = "显示亮度";
-    const char *hint_text = "本机亮度可由小智 MCP 调节；外部机器控制协议待定";
+    const char *initial_status = "机器人未探测";
+    const char *probe_text = "探测";
+    const char *move_text = "移动";
+    const char *stop_text = "停止";
+    const char *forward_text = "前进";
+    const char *back_text = "后退";
+    const char *left_text = "左转";
+    const char *right_text = "右转";
 #else
-    const char *title_text = "DISPLAY BRIGHTNESS";
-    const char *hint_text = "Tab5 brightness is available through Xiaozhi MCP; external machine protocol is pending.";
+    const char *initial_status = "ROBOT NOT PROBED";
+    const char *probe_text = "PING";
+    const char *move_text = "MOVE";
+    const char *stop_text = "STOP";
+    const char *forward_text = "FWD";
+    const char *back_text = "BACK";
+    const char *left_text = "LEFT";
+    const char *right_text = "RIGHT";
 #endif
-    lv_obj_t *title = create_label(parent, title_text, &tab5_ui_zh_22,
-                                   lv_color_hex(0xE2E8F0));
-    lv_obj_align(title, LV_ALIGN_CENTER, 0, -86);
 
-    page->brightness_label = create_label(parent, "100%", &tab5_ui_zh_22,
-                                          lv_color_hex(0x91A7BF));
-    lv_obj_align(page->brightness_label, LV_ALIGN_CENTER, 0, -34);
+    const lv_coord_t probe_width = 188;
+    const lv_coord_t probe_x = width - 24 - probe_width;
+    page->status_label = create_label(parent, initial_status, &tab5_ui_zh_22,
+                                      lv_color_hex(0xC1D0E0));
+    lv_obj_set_pos(page->status_label, 24, 20);
+    lv_obj_set_width(page->status_label, probe_x - 24 - 16);
+    lv_label_set_long_mode(page->status_label, LV_LABEL_LONG_MODE_DOTS);
 
-    page->brightness_slider = lv_slider_create(parent);
-    lv_obj_set_size(page->brightness_slider, width - 320, 32);
-    lv_obj_align(page->brightness_slider, LV_ALIGN_CENTER, 0, 26);
-    lv_slider_set_range(page->brightness_slider,
-                        TAB5_DISPLAY_BRIGHTNESS_MIN,
-                        TAB5_DISPLAY_BRIGHTNESS_MAX);
-    lv_slider_set_value(page->brightness_slider,
-                        tab5_device_control_get_brightness(), LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(page->brightness_slider,
-                              lv_color_hex(0x314962), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(page->brightness_slider,
-                              lv_color_hex(page->accent_hex),
-                              LV_PART_INDICATOR);
-    lv_obj_add_event_cb(page->brightness_slider,
-                        dispatch_brightness_changed,
-                        LV_EVENT_VALUE_CHANGED, page);
+    (void)create_robot_button(parent, probe_x, 12, probe_width, 44,
+                              probe_text, page, 0, TAB5_UI_ROBOT_ACTION_PROBE,
+                              -1, 0x1A2B40, 0x314962);
 
-    page->status_label = create_label(parent, hint_text, &tab5_ui_zh_22,
-                                      lv_color_hex(0x91A7BF));
-    lv_obj_set_width(page->status_label, width - 128);
-    lv_label_set_long_mode(page->status_label, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_style_text_align(page->status_label, LV_TEXT_ALIGN_CENTER,
-                                LV_PART_MAIN);
-    lv_obj_align(page->status_label, LV_ALIGN_CENTER, 0, 104);
-    tab5_ui_shell_set_display_brightness(
-        tab5_device_control_get_brightness());
+    const lv_coord_t dpad_cell = 88;
+    const lv_coord_t dpad_gap = 8;
+    const lv_coord_t dpad_x = 24;
+    const lv_coord_t dpad_y = 64;
+    const lv_coord_t dpad_step = dpad_cell + dpad_gap;
+    const lv_coord_t dpad_width = dpad_cell * 3 + dpad_gap * 2;
+
+    (void)create_robot_button(parent, dpad_x + dpad_step, dpad_y,
+                              dpad_cell, dpad_cell, forward_text, page, 1,
+                              TAB5_UI_ROBOT_ACTION_SEND, 21, 0x1A2B40,
+                              0x314962);
+    (void)create_robot_button(parent, dpad_x, dpad_y + dpad_step,
+                              dpad_cell, dpad_cell, left_text, page, 2,
+                              TAB5_UI_ROBOT_ACTION_SEND, 34, 0x1A2B40,
+                              0x314962);
+    (void)create_robot_button(parent, dpad_x + dpad_step * 2,
+                              dpad_y + dpad_step, dpad_cell, dpad_cell,
+                              right_text, page, 3, TAB5_UI_ROBOT_ACTION_SEND,
+                              35, 0x1A2B40, 0x314962);
+    (void)create_robot_button(parent, dpad_x + dpad_step,
+                              dpad_y + dpad_step * 2, dpad_cell, dpad_cell,
+                              back_text, page, 4, TAB5_UI_ROBOT_ACTION_SEND,
+                              22, 0x1A2B40, 0x314962);
+
+    lv_obj_t *center = create_panel(parent, dpad_x + dpad_step,
+                                    dpad_y + dpad_step, dpad_cell, dpad_cell,
+                                    0x101B2B, 0x263A52, 16);
+    lv_obj_t *center_label = create_label(center, move_text, &tab5_ui_zh_22,
+                                          lv_color_hex(0x71839A));
+    lv_obj_center(center_label);
+
+    const lv_coord_t stop_y = dpad_y + dpad_step * 3;
+    (void)create_robot_button(parent, dpad_x, stop_y, dpad_width, 48,
+                              stop_text, page, 5, TAB5_UI_ROBOT_ACTION_SEND,
+                              19, 0x3A1E24, 0x7A2E3A);
+
+    const lv_coord_t action_x0 = 352;
+    const lv_coord_t action_y0 = 64;
+    const lv_coord_t action_width = 252;
+    const lv_coord_t action_height = 76;
+    const lv_coord_t action_gap_x = 14;
+    const lv_coord_t action_gap_y = 12;
+    const size_t action_count =
+        sizeof(s_robot_action_presets) / sizeof(s_robot_action_presets[0]);
+    for (size_t i = 0; i < action_count; ++i) {
+        const lv_coord_t x =
+            action_x0 + (lv_coord_t)(i % 3) * (action_width + action_gap_x);
+        const lv_coord_t y =
+            action_y0 + (lv_coord_t)(i / 3) * (action_height + action_gap_y);
+        (void)create_robot_button(parent, x, y, action_width, action_height,
+                                  s_robot_action_presets[i].label, page, 6 + i,
+                                  TAB5_UI_ROBOT_ACTION_SEND,
+                                  s_robot_action_presets[i].action_id,
+                                  0x1A2B40, 0x314962);
+    }
+
+    ESP_LOGI(TAG,
+             "ROBOT_PAGE_LAYOUT actions=%u dpad=%d,%d status_width=%d",
+             (unsigned)action_count, (int)dpad_x, (int)dpad_y,
+             (int)(probe_x - 24 - 16));
 }
 
 static lv_obj_t *create_media_button(lv_obj_t *parent, lv_coord_t x,
@@ -996,6 +1123,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     const char *saved_text = "连接已保存";
     const char *clear_text = "清除已保存";
     const char *diagnostics_text = "音频 / SD 诊断";
+    const char *brightness_text = "亮度";
 #else
     const char *initial_status = "WI-FI NOT STARTED";
     const char *scan_text = "SCAN";
@@ -1008,6 +1136,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     const char *saved_text = "USE SAVED";
     const char *clear_text = "CLEAR SAVED";
     const char *diagnostics_text = "AUDIO / SD TEST";
+    const char *brightness_text = "BRIGHTNESS";
 #endif
 
     page->status_label = create_label(body, initial_status, &tab5_ui_zh_22,
@@ -1022,7 +1151,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
                                           lv_color_hex(0xC1D0E0));
     lv_obj_set_pos(nearby_label, 184, 25);
 
-    page->wifi_ap_list = create_panel(body, 24, 72, 500, 325,
+    page->wifi_ap_list = create_panel(body, 24, 72, 500, 240,
                                       0x101B2B, 0x263A52, 14);
     lv_obj_set_scrollable(page->wifi_ap_list, true);
     lv_obj_set_style_pad_all(page->wifi_ap_list, 8, LV_PART_MAIN);
@@ -1079,6 +1208,43 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
                        TAB5_UI_WIFI_ACTION_CLEAR_SAVED);
     create_wifi_button(body, 782, 344, 250, 48, diagnostics_text, page, 5,
                        TAB5_UI_WIFI_ACTION_DIAGNOSTICS);
+
+    const lv_coord_t brightness_y = 332;
+    lv_obj_t *brightness_title = create_label(body, brightness_text,
+                                               &tab5_ui_zh_22,
+                                               lv_color_hex(0x91A7BF));
+    lv_obj_set_pos(brightness_title, 24, brightness_y);
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+    const lv_coord_t brightness_slider_x = 92;
+#else
+    const lv_coord_t brightness_slider_x = 176;
+#endif
+    page->brightness_slider = lv_slider_create(body);
+    lv_obj_set_pos(page->brightness_slider, brightness_slider_x,
+                   brightness_y - 2);
+    lv_obj_set_size(page->brightness_slider, 430 - brightness_slider_x - 12,
+                    32);
+    lv_slider_set_range(page->brightness_slider,
+                        TAB5_DISPLAY_BRIGHTNESS_MIN,
+                        TAB5_DISPLAY_BRIGHTNESS_MAX);
+    lv_slider_set_value(page->brightness_slider,
+                        tab5_device_control_get_brightness(), LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(page->brightness_slider,
+                              lv_color_hex(0x314962), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(page->brightness_slider,
+                              lv_color_hex(page->accent_hex),
+                              LV_PART_INDICATOR);
+    page->brightness_label = create_label(body, "", &tab5_ui_zh_22,
+                                          lv_color_hex(0x91A7BF));
+    lv_obj_set_pos(page->brightness_label, 430, brightness_y);
+    char initial_brightness[16];
+    (void)snprintf(initial_brightness, sizeof(initial_brightness), "%d%%",
+                   tab5_device_control_get_brightness());
+    set_label_text_with_glyph_fallback(page->brightness_label,
+                                       initial_brightness);
+    lv_obj_add_event_cb(page->brightness_slider,
+                        dispatch_brightness_changed,
+                        LV_EVENT_VALUE_CHANGED, page);
 
     page->wifi_keyboard = lv_keyboard_create(page->view);
     lv_keyboard_set_mode(page->wifi_keyboard, LV_KEYBOARD_MODE_TEXT_LOWER);
@@ -1363,6 +1529,13 @@ void tab5_ui_shell_set_voice_action_callback(
 {
     s_shell.voice_action_cb = callback;
     s_shell.voice_action_user_data = user_data;
+}
+
+void tab5_ui_shell_set_robot_action_callback(
+    tab5_ui_robot_action_cb_t callback, void *user_data)
+{
+    s_shell.robot_action_cb = callback;
+    s_shell.robot_action_user_data = user_data;
 }
 
 void tab5_ui_shell_set_brightness_changed_callback(
@@ -1792,7 +1965,7 @@ void tab5_ui_shell_set_display_brightness(int percent)
 
     for (size_t i = 0; i < TAB5_UI_MODULE_COUNT; ++i) {
         tab5_ui_page_t *page = &s_shell.pages[i];
-        if (page->module_id != TAB5_UI_MODULE_DEVICE_CONTROL) {
+        if (page->module_id != TAB5_UI_MODULE_SETTINGS) {
             continue;
         }
         page->brightness_programmatic_update = true;
@@ -1800,12 +1973,8 @@ void tab5_ui_shell_set_display_brightness(int percent)
             lv_slider_set_value(page->brightness_slider, percent, LV_ANIM_OFF);
         }
         if (page->brightness_label != NULL) {
-            char label[24];
-#if CONFIG_TAB5_HMI_LANG_ZH_CN
-            (void)snprintf(label, sizeof(label), "亮度 %d%%", percent);
-#else
-            (void)snprintf(label, sizeof(label), "BRIGHTNESS %d%%", percent);
-#endif
+            char label[16];
+            (void)snprintf(label, sizeof(label), "%d%%", percent);
             set_label_text_with_glyph_fallback(page->brightness_label, label);
         }
         page->brightness_programmatic_update = false;
