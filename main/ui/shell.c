@@ -2,6 +2,7 @@
 
 #include "sdkconfig.h"
 #include "device_control/tab5_device_control.h"
+#include "esp_heap_caps.h"
 #include "storage/usb_storage.h"
 #include "esp_log.h"
 #include "misc/cache/instance/lv_image_cache.h"
@@ -14,6 +15,8 @@
 
 LV_FONT_DECLARE(tab5_ui_zh_28);
 LV_FONT_DECLARE(tab5_ui_zh_22);
+LV_FONT_DECLARE(lv_font_montserrat_28);
+LV_FONT_DECLARE(lv_font_montserrat_14);
 
 #define TAB5_UI_MODULE_COUNT 5
 #define TAB5_UI_MEDIA_MAX_ITEMS 32
@@ -23,6 +26,10 @@ LV_FONT_DECLARE(tab5_ui_zh_22);
 #define TAB5_UI_WIFI_SSID_MAX_LEN 32
 #define TAB5_UI_VOICE_BUTTON_COUNT 4
 #define TAB5_UI_ROBOT_BUTTON_COUNT 18
+#define TAB5_UI_TOP_BAR_MARGIN 48
+#define TAB5_UI_TOP_STATUS_WIDTH 200
+#define TAB5_UI_TOUCH_STATUS_WIDTH 206
+#define TAB5_UI_TOP_STATUS_GAP 16
 
 #if CONFIG_TAB5_HMI_LANG_ZH_CN
 #define TAB5_UI_HOME_HEADING "TAB5 控制"
@@ -91,6 +98,8 @@ struct tab5_ui_page {
     lv_coord_t media_list_width;
     lv_coord_t media_list_height;
     lv_obj_t *picture_image;
+    lv_obj_t *picture_fullscreen;
+    lv_obj_t *picture_fullscreen_image;
     bool picture_draw_trace_pending;
     lv_obj_t *wifi_ap_list;
     lv_obj_t *wifi_ssid_textarea;
@@ -117,6 +126,10 @@ struct tab5_ui_shell_state {
     lv_obj_t *home_view;
     lv_obj_t *touch_status_label;
     lv_obj_t *touch_status_dot;
+    lv_obj_t *system_status_panel;
+    lv_obj_t *system_wifi_label;
+    lv_obj_t *system_wifi_off_label;
+    lv_obj_t *system_battery_label;
     tab5_ui_page_t pages[TAB5_UI_MODULE_COUNT];
     tab5_ui_robot_action_context_t
         robot_action_contexts[TAB5_UI_ROBOT_BUTTON_COUNT];
@@ -160,6 +173,46 @@ static const tab5_ui_module_t s_modules[TAB5_UI_MODULE_COUNT] = {
 static tab5_ui_shell_state_t s_shell;
 static const char *TAG = "TAB5_UI";
 
+#if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
+/* LVGL's TLSF allocator accepts at most 65540 bytes per pool, so extend the
+ * UI heap with several PSRAM pools instead of one large pool. */
+#define TAB5_UI_PSRAM_POOL_BYTES (64U * 1024U)
+#define TAB5_UI_PSRAM_POOL_COUNT 8U
+static void *s_lvgl_psram_pools[TAB5_UI_PSRAM_POOL_COUNT];
+
+static void add_lvgl_psram_heap(void)
+{
+    size_t added = 0;
+    for (size_t i = 0; i < TAB5_UI_PSRAM_POOL_COUNT; ++i) {
+        if (s_lvgl_psram_pools[i] != NULL) {
+            ++added;
+            continue;
+        }
+        void *memory = heap_caps_aligned_alloc(
+            16, TAB5_UI_PSRAM_POOL_BYTES,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (memory == NULL) {
+            ESP_LOGW(TAG, "Could not allocate %u bytes of PSRAM for LVGL",
+                     (unsigned)TAB5_UI_PSRAM_POOL_BYTES);
+            break;
+        }
+        if (lv_mem_add_pool(memory, TAB5_UI_PSRAM_POOL_BYTES) == NULL) {
+            ESP_LOGW(TAG, "Could not add a PSRAM pool to LVGL");
+            heap_caps_free(memory);
+            break;
+        }
+        s_lvgl_psram_pools[i] = memory;
+        ++added;
+    }
+    if (added > 0) {
+        ESP_LOGI(TAG,
+                 "LVGL heap extended with %u bytes from PSRAM (%u pools)",
+                 (unsigned)(added * TAB5_UI_PSRAM_POOL_BYTES),
+                 (unsigned)added);
+    }
+}
+#endif
+
 static void trace_picture_draw(lv_event_t *event)
 {
     tab5_ui_page_t *page = lv_event_get_user_data(event);
@@ -180,6 +233,112 @@ static void trace_picture_draw(lv_event_t *event)
              (int)lv_image_get_src_width(page->picture_image),
              (int)lv_image_get_src_height(page->picture_image),
              (long)lv_image_get_scale(page->picture_image), page->picture_path);
+}
+
+static void close_picture_fullscreen(tab5_ui_page_t *page)
+{
+    if (page == NULL || page->picture_fullscreen == NULL ||
+        lv_obj_is_hidden(page->picture_fullscreen)) {
+        return;
+    }
+
+    lv_obj_set_hidden(page->picture_fullscreen, true);
+    if (page->picture_fullscreen_image != NULL) {
+        lv_image_set_src(page->picture_fullscreen_image, NULL);
+    }
+    ESP_LOGI(TAG, "PICTURE_FULLSCREEN_CLOSED path=%s", page->picture_path);
+}
+
+static bool picture_needs_quarter_turn(int32_t image_width,
+                                       int32_t image_height,
+                                       int32_t screen_width,
+                                       int32_t screen_height)
+{
+    if (image_width == image_height) {
+        return false;
+    }
+
+    const bool image_is_portrait = image_height > image_width;
+    const bool screen_is_portrait = screen_height > screen_width;
+    return image_is_portrait != screen_is_portrait;
+}
+
+static uint32_t picture_fullscreen_scale(int32_t screen_width,
+                                         int32_t screen_height,
+                                         int32_t image_width,
+                                         int32_t image_height,
+                                         bool rotate)
+{
+    const int32_t base_width = rotate ? image_height : image_width;
+    const int32_t base_height = rotate ? image_width : image_height;
+    const int32_t scale_x = (int32_t)(((int64_t)screen_width * LV_SCALE_NONE +
+                                       base_width - 1) / base_width);
+    const int32_t scale_y = (int32_t)(((int64_t)screen_height * LV_SCALE_NONE +
+                                       base_height - 1) / base_height);
+    const int32_t scale = scale_x > scale_y ? scale_x : scale_y;
+    if (scale >= (int32_t)UINT16_MAX) {
+        return UINT16_MAX;
+    }
+
+    /* One extra step hides integer pivot/offset rounding at the screen edge. */
+    return (uint32_t)(scale + 1);
+}
+
+static void toggle_picture_fullscreen(lv_event_t *event)
+{
+    tab5_ui_page_t *page = lv_event_get_user_data(event);
+    if (page == NULL || page->module_id != TAB5_UI_MODULE_PICTURES ||
+        page->picture_image == NULL || page->picture_fullscreen == NULL ||
+        page->picture_fullscreen_image == NULL) {
+        return;
+    }
+
+    if (!lv_obj_is_hidden(page->picture_fullscreen)) {
+        close_picture_fullscreen(page);
+        return;
+    }
+
+    const void *source = lv_image_get_src(page->picture_image);
+    if (source == NULL || page->picture_path[0] == '\0') {
+        return;
+    }
+
+    /* The viewer and the preview share the decoded image buffer. */
+    lv_obj_t *fullscreen_image = page->picture_fullscreen_image;
+    lv_image_set_src(fullscreen_image, source);
+
+    const int32_t screen_width = lv_obj_get_width(fullscreen_image);
+    const int32_t screen_height = lv_obj_get_height(fullscreen_image);
+    const int32_t image_width = lv_image_get_src_width(fullscreen_image);
+    const int32_t image_height = lv_image_get_src_height(fullscreen_image);
+    if (screen_width <= 0 || screen_height <= 0 ||
+        image_width <= 0 || image_height <= 0) {
+        lv_image_set_src(fullscreen_image, NULL);
+        return;
+    }
+
+    /* Match the image's long edge with the screen's long edge: a portrait
+     * image on a landscape screen is turned a quarter clockwise first. */
+    const bool rotate = picture_needs_quarter_turn(
+        image_width, image_height, screen_width, screen_height);
+    const uint32_t scale = picture_fullscreen_scale(
+        screen_width, screen_height, image_width, image_height, rotate);
+    lv_image_set_pivot(fullscreen_image, image_width / 2, image_height / 2);
+    lv_image_set_rotation(fullscreen_image, rotate ? 900 : 0);
+    lv_image_set_scale(fullscreen_image, scale);
+
+    lv_obj_set_hidden(page->picture_fullscreen, false);
+    lv_obj_move_foreground(page->picture_fullscreen);
+    lv_obj_update_layout(fullscreen_image);
+    ESP_LOGI(TAG,
+             "PICTURE_FULLSCREEN_OPENED visible=%d object=%dx%d source=%dx%d rotation=%ld scale=%ld rotate=%d path=%s",
+             lv_obj_is_visible(fullscreen_image),
+             (int)lv_obj_get_width(fullscreen_image),
+             (int)lv_obj_get_height(fullscreen_image),
+             (int)image_width, (int)image_height,
+             (long)lv_image_get_rotation(fullscreen_image),
+             (long)lv_image_get_scale(fullscreen_image), rotate ? 1 : 0,
+             page->picture_path);
 }
 
 static lv_obj_t *create_label(lv_obj_t *parent, const char *text,
@@ -224,6 +383,49 @@ static void set_view_background(lv_obj_t *view, lv_coord_t width,
     lv_obj_set_style_pad_all(view, 0, LV_PART_MAIN);
 }
 
+static const char *battery_symbol_for_percent(int percent)
+{
+    if (percent >= 88) {
+        return LV_SYMBOL_BATTERY_FULL;
+    }
+    if (percent >= 63) {
+        return LV_SYMBOL_BATTERY_3;
+    }
+    if (percent >= 38) {
+        return LV_SYMBOL_BATTERY_2;
+    }
+    if (percent >= 13) {
+        return LV_SYMBOL_BATTERY_1;
+    }
+    return LV_SYMBOL_BATTERY_EMPTY;
+}
+
+static void create_system_status_panel(lv_coord_t width)
+{
+    const lv_coord_t x = width - TAB5_UI_TOP_BAR_MARGIN -
+                          TAB5_UI_TOP_STATUS_WIDTH;
+    lv_obj_t *panel = create_panel(s_shell.root, x, 42,
+                                   TAB5_UI_TOP_STATUS_WIDTH, 52,
+                                   0x142236, 0x263A52, 26);
+    lv_obj_set_clickable(panel, false);
+    s_shell.system_status_panel = panel;
+
+    s_shell.system_wifi_label = create_label(
+        panel, LV_SYMBOL_WIFI, &lv_font_montserrat_28,
+        lv_color_hex(0x71839A));
+    lv_obj_align(s_shell.system_wifi_label, LV_ALIGN_LEFT_MID, 14, 0);
+
+    s_shell.system_wifi_off_label = create_label(
+        panel, LV_SYMBOL_CLOSE, &lv_font_montserrat_14,
+        lv_color_hex(0xF87171));
+    lv_obj_set_pos(s_shell.system_wifi_off_label, 34, 6);
+
+    s_shell.system_battery_label = create_label(
+        panel, LV_SYMBOL_BATTERY_EMPTY " --", &lv_font_montserrat_28,
+        lv_color_hex(0xC1D0E0));
+    lv_obj_align(s_shell.system_battery_label, LV_ALIGN_LEFT_MID, 63, 0);
+}
+
 static void show_module(lv_event_t *event)
 {
     tab5_ui_page_t *page = lv_event_get_user_data(event);
@@ -249,6 +451,7 @@ static void show_home(lv_event_t *event)
         return;
     }
 
+    close_picture_fullscreen(page);
     lv_obj_set_hidden(page->view, true);
     if (page->wifi_keyboard != NULL) {
         lv_obj_set_hidden(page->wifi_keyboard, true);
@@ -297,14 +500,14 @@ static void create_module_card(lv_obj_t *parent, lv_coord_t x,
 
     char number[3] = {(char)('0' + ((index + 1) / 10)),
                       (char)('0' + ((index + 1) % 10)), '\0'};
-    lv_obj_t *number_label = create_label(badge, number, &tab5_ui_zh_22, accent);
+    lv_obj_t *number_label = create_label(badge, number, &tab5_ui_zh_28, accent);
     lv_obj_center(number_label);
 
-    lv_obj_t *title = create_label(card, module->title, &tab5_ui_zh_22,
+    lv_obj_t *title = create_label(card, module->title, &tab5_ui_zh_28,
                                    lv_color_hex(0xF1F5F9));
     lv_obj_set_pos(title, 22, 112);
 
-    lv_obj_t *subtitle = create_label(card, module->subtitle, &tab5_ui_zh_22,
+    lv_obj_t *subtitle = create_label(card, module->subtitle, &tab5_ui_zh_28,
                                       lv_color_hex(0x91A7BF));
     lv_obj_set_pos(subtitle, 22, 160);
 
@@ -316,7 +519,7 @@ static void create_module_card(lv_obj_t *parent, lv_coord_t x,
     lv_obj_set_style_border_width(rule, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(rule, 0, LV_PART_MAIN);
 
-    lv_obj_t *open_label = create_label(card, TAB5_UI_CARD_ACTION, &tab5_ui_zh_22,
+    lv_obj_t *open_label = create_label(card, TAB5_UI_CARD_ACTION, &tab5_ui_zh_28,
                                         lv_color_hex(0xC1D0E0));
     lv_obj_set_pos(open_label, 22, 238);
 }
@@ -331,11 +534,15 @@ static void create_home_view(lv_coord_t width, lv_coord_t height)
                                      lv_color_hex(0xF1F5F9));
     lv_obj_set_pos(heading, 48, 34);
 
-    lv_obj_t *hint = create_label(home, TAB5_UI_HOME_HINT, &tab5_ui_zh_22,
+    lv_obj_t *hint = create_label(home, TAB5_UI_HOME_HINT, &tab5_ui_zh_28,
                                   lv_color_hex(0x91A7BF));
     lv_obj_set_pos(hint, 48, 85);
 
-    lv_obj_t *status = create_panel(home, width - 254, 42, 206, 52,
+    const lv_coord_t status_x = width - TAB5_UI_TOP_BAR_MARGIN -
+        TAB5_UI_TOP_STATUS_WIDTH - TAB5_UI_TOP_STATUS_GAP -
+        TAB5_UI_TOUCH_STATUS_WIDTH;
+    lv_obj_t *status = create_panel(home, status_x, 42,
+                                    TAB5_UI_TOUCH_STATUS_WIDTH, 52,
                                     0x142236, 0x263A52, 26);
     s_shell.touch_status_dot = lv_obj_create(status);
     lv_obj_set_pos(s_shell.touch_status_dot, 17, 16);
@@ -371,7 +578,7 @@ static void create_home_view(lv_coord_t width, lv_coord_t height)
                            &s_modules[i], page, i);
     }
 
-    lv_obj_t *footer = create_label(home, TAB5_UI_HOME_FOOTER, &tab5_ui_zh_22,
+    lv_obj_t *footer = create_label(home, TAB5_UI_HOME_FOOTER, &tab5_ui_zh_28,
                                     lv_color_hex(0x71839A));
     lv_obj_align(footer, LV_ALIGN_BOTTOM_MID, 0, -24);
 }
@@ -387,7 +594,7 @@ static void create_back_button(lv_obj_t *parent, tab5_ui_page_t *page)
                                   LV_PART_MAIN | LV_STATE_PRESSED);
     lv_obj_add_event_cb(button, show_home, LV_EVENT_CLICKED, page);
 
-    lv_obj_t *label = create_label(button, TAB5_UI_BACK_LABEL, &tab5_ui_zh_22,
+    lv_obj_t *label = create_label(button, TAB5_UI_BACK_LABEL, &tab5_ui_zh_28,
                                    lv_color_hex(0xE2E8F0));
     lv_obj_center(label);
 }
@@ -488,7 +695,7 @@ static lv_obj_t *create_voice_action_button(
     lv_obj_add_event_cb(button, dispatch_voice_action, LV_EVENT_CLICKED,
                         context);
 
-    lv_obj_t *label = create_label(button, text, &tab5_ui_zh_22,
+    lv_obj_t *label = create_label(button, text, &tab5_ui_zh_28,
                                    lv_color_hex(0xE2E8F0));
     lv_obj_center(label);
     return button;
@@ -508,7 +715,7 @@ static void create_voice_page_content(tab5_ui_page_t *page, lv_obj_t *parent,
     const char *start_text = "START LISTENING";
     const char *stop_text = "STOP AND SEND";
 #endif
-    page->status_label = create_label(parent, waiting_text, &tab5_ui_zh_22,
+    page->status_label = create_label(parent, waiting_text, &tab5_ui_zh_28,
                                       lv_color_hex(0xE2E8F0));
     lv_obj_set_width(page->status_label, width - 120);
     lv_label_set_long_mode(page->status_label, LV_LABEL_LONG_MODE_WRAP);
@@ -575,7 +782,7 @@ static lv_obj_t *create_robot_button(
     lv_obj_add_event_cb(button, dispatch_robot_action, LV_EVENT_CLICKED,
                         context);
 
-    lv_obj_t *label = create_label(button, text, &tab5_ui_zh_22,
+    lv_obj_t *label = create_label(button, text, &tab5_ui_zh_28,
                                    lv_color_hex(0xE2E8F0));
     lv_obj_center(label);
     return button;
@@ -609,7 +816,7 @@ static void create_device_control_content(tab5_ui_page_t *page,
 
     const lv_coord_t probe_width = 188;
     const lv_coord_t probe_x = width - 24 - probe_width;
-    page->status_label = create_label(parent, initial_status, &tab5_ui_zh_22,
+    page->status_label = create_label(parent, initial_status, &tab5_ui_zh_28,
                                       lv_color_hex(0xC1D0E0));
     lv_obj_set_pos(page->status_label, 24, 20);
     lv_obj_set_width(page->status_label, probe_x - 24 - 16);
@@ -619,48 +826,53 @@ static void create_device_control_content(tab5_ui_page_t *page,
                               probe_text, page, 0, TAB5_UI_ROBOT_ACTION_PROBE,
                               -1, 0x1A2B40, 0x314962);
 
-    const lv_coord_t dpad_cell = 88;
-    const lv_coord_t dpad_gap = 8;
+    const lv_coord_t dpad_cell_width = 128;
+    const lv_coord_t dpad_cell_height = 96;
+    const lv_coord_t dpad_gap = 6;
     const lv_coord_t dpad_x = 24;
     const lv_coord_t dpad_y = 64;
-    const lv_coord_t dpad_step = dpad_cell + dpad_gap;
-    const lv_coord_t dpad_width = dpad_cell * 3 + dpad_gap * 2;
+    const lv_coord_t dpad_step_x = dpad_cell_width + dpad_gap;
+    const lv_coord_t dpad_step_y = dpad_cell_height + dpad_gap;
+    const lv_coord_t dpad_width = dpad_cell_width * 3 + dpad_gap * 2;
 
-    (void)create_robot_button(parent, dpad_x + dpad_step, dpad_y,
-                              dpad_cell, dpad_cell, forward_text, page, 1,
-                              TAB5_UI_ROBOT_ACTION_SEND, 21, 0x1A2B40,
+    (void)create_robot_button(parent, dpad_x + dpad_step_x, dpad_y,
+                              dpad_cell_width, dpad_cell_height, forward_text,
+                              page, 1, TAB5_UI_ROBOT_ACTION_SEND, 21,
+                              0x1A2B40, 0x314962);
+    (void)create_robot_button(parent, dpad_x, dpad_y + dpad_step_y,
+                              dpad_cell_width, dpad_cell_height, left_text,
+                              page, 2, TAB5_UI_ROBOT_ACTION_SEND, 34,
+                              0x1A2B40, 0x314962);
+    (void)create_robot_button(parent, dpad_x + dpad_step_x * 2,
+                              dpad_y + dpad_step_y, dpad_cell_width,
+                              dpad_cell_height, right_text, page, 3,
+                              TAB5_UI_ROBOT_ACTION_SEND, 35, 0x1A2B40,
                               0x314962);
-    (void)create_robot_button(parent, dpad_x, dpad_y + dpad_step,
-                              dpad_cell, dpad_cell, left_text, page, 2,
-                              TAB5_UI_ROBOT_ACTION_SEND, 34, 0x1A2B40,
+    (void)create_robot_button(parent, dpad_x + dpad_step_x,
+                              dpad_y + dpad_step_y * 2, dpad_cell_width,
+                              dpad_cell_height, back_text, page, 4,
+                              TAB5_UI_ROBOT_ACTION_SEND, 22, 0x1A2B40,
                               0x314962);
-    (void)create_robot_button(parent, dpad_x + dpad_step * 2,
-                              dpad_y + dpad_step, dpad_cell, dpad_cell,
-                              right_text, page, 3, TAB5_UI_ROBOT_ACTION_SEND,
-                              35, 0x1A2B40, 0x314962);
-    (void)create_robot_button(parent, dpad_x + dpad_step,
-                              dpad_y + dpad_step * 2, dpad_cell, dpad_cell,
-                              back_text, page, 4, TAB5_UI_ROBOT_ACTION_SEND,
-                              22, 0x1A2B40, 0x314962);
 
-    lv_obj_t *center = create_panel(parent, dpad_x + dpad_step,
-                                    dpad_y + dpad_step, dpad_cell, dpad_cell,
-                                    0x101B2B, 0x263A52, 16);
-    lv_obj_t *center_label = create_label(center, move_text, &tab5_ui_zh_22,
+    lv_obj_t *center = create_panel(parent, dpad_x + dpad_step_x,
+                                    dpad_y + dpad_step_y, dpad_cell_width,
+                                    dpad_cell_height, 0x101B2B, 0x263A52, 16);
+    lv_obj_t *center_label = create_label(center, move_text, &tab5_ui_zh_28,
                                           lv_color_hex(0x71839A));
     lv_obj_center(center_label);
 
-    const lv_coord_t stop_y = dpad_y + dpad_step * 3;
-    (void)create_robot_button(parent, dpad_x, stop_y, dpad_width, 48,
+    const lv_coord_t stop_y = dpad_y + dpad_step_y * 3;
+    (void)create_robot_button(parent, dpad_x, stop_y, dpad_width, 44,
                               stop_text, page, 5, TAB5_UI_ROBOT_ACTION_SEND,
                               19, 0x3A1E24, 0x7A2E3A);
 
-    const lv_coord_t action_x0 = 352;
+    const lv_coord_t action_x0 = dpad_x + dpad_width + 20;
     const lv_coord_t action_y0 = 64;
-    const lv_coord_t action_width = 252;
-    const lv_coord_t action_height = 76;
-    const lv_coord_t action_gap_x = 14;
+    const lv_coord_t action_gap_x = 12;
     const lv_coord_t action_gap_y = 12;
+    const lv_coord_t action_width =
+        (width - action_x0 - 24 - action_gap_x * 2) / 3;
+    const lv_coord_t action_height = 68;
     const size_t action_count =
         sizeof(s_robot_action_presets) / sizeof(s_robot_action_presets[0]);
     for (size_t i = 0; i < action_count; ++i) {
@@ -676,8 +888,10 @@ static void create_device_control_content(tab5_ui_page_t *page,
     }
 
     ESP_LOGI(TAG,
-             "ROBOT_PAGE_LAYOUT actions=%u dpad=%d,%d status_width=%d",
+             "ROBOT_PAGE_LAYOUT actions=%u dpad=%d,%d dpad_cell=%dx%d action=%dx%d status_width=%d",
              (unsigned)action_count, (int)dpad_x, (int)dpad_y,
+             (int)dpad_cell_width, (int)dpad_cell_height,
+             (int)action_width, (int)action_height,
              (int)(probe_x - 24 - 16));
 }
 
@@ -704,7 +918,7 @@ static lv_obj_t *create_media_button(lv_obj_t *parent, lv_coord_t x,
     lv_obj_add_event_cb(button, dispatch_media_action, LV_EVENT_CLICKED,
                         context);
 
-    lv_obj_t *label = create_label(button, text, &tab5_ui_zh_22,
+    lv_obj_t *label = create_label(button, text, &tab5_ui_zh_28,
                                    lv_color_hex(0xE2E8F0));
     lv_obj_center(label);
     return button;
@@ -789,15 +1003,17 @@ static void set_label_text_with_glyph_fallback(lv_obj_t *label,
             (const unsigned char *)&text[source_offset],
             strlen(&text[source_offset]), &sequence_len);
         lv_font_glyph_dsc_t glyph;
-        const bool supported = codepoint != UINT32_MAX &&
-            lv_font_get_glyph_dsc(&tab5_ui_zh_22, &glyph, codepoint, 0);
+        const lv_font_t *font =
+            lv_obj_get_style_text_font(label, LV_PART_MAIN);
+        const bool supported = codepoint != UINT32_MAX && font != NULL &&
+            lv_font_get_glyph_dsc(font, &glyph, codepoint, 0);
 
         if (supported) {
             memcpy(&safe_text[output_offset], &text[source_offset], sequence_len);
             output_offset += sequence_len;
         } else {
             if (codepoint == 0x8F93U) {
-                ESP_LOGE(TAG, "UI_FONT_GLYPH_MISSING codepoint=U+8F93 size=22");
+                ESP_LOGE(TAG, "UI_FONT_GLYPH_MISSING codepoint=U+8F93");
             }
             safe_text[output_offset++] = '?';
         }
@@ -1046,7 +1262,7 @@ static lv_obj_t *create_wifi_button(lv_obj_t *parent, lv_coord_t x,
     lv_obj_add_event_cb(button, dispatch_wifi_action, LV_EVENT_CLICKED,
                         context);
 
-    lv_obj_t *label = create_label(button, text, &tab5_ui_zh_22,
+    lv_obj_t *label = create_label(button, text, &tab5_ui_zh_28,
                                    lv_color_hex(0xE2E8F0));
     lv_obj_center(label);
     return button;
@@ -1068,8 +1284,8 @@ static void style_wifi_textarea(lv_obj_t *textarea)
 
 static void create_wifi_ap_row(tab5_ui_page_t *page, size_t index)
 {
-    const lv_coord_t row_height = 44;
-    const lv_coord_t row_gap = 5;
+    const lv_coord_t row_height = 48;
+    const lv_coord_t row_gap = 4;
     const lv_coord_t row_width = lv_obj_get_width(page->wifi_ap_list) - 16;
     lv_obj_t *row = create_panel(page->wifi_ap_list, 0,
                                  (lv_coord_t)(index * (row_height + row_gap)),
@@ -1091,9 +1307,9 @@ static void create_wifi_ap_row(tab5_ui_page_t *page, size_t index)
     (void)snprintf(row_text, sizeof(row_text), "%s   %d dBm  %s",
                    access_point->ssid, access_point->rssi,
                    access_point->secured ? "LOCK" : "OPEN");
-    lv_obj_t *label = create_label(row, "", &tab5_ui_zh_22,
+    lv_obj_t *label = create_label(row, "", &tab5_ui_zh_28,
                                    lv_color_hex(0xE2E8F0));
-    lv_obj_set_pos(label, 12, 7);
+    lv_obj_set_pos(label, 12, 6);
     lv_obj_set_width(label, row_width - 24);
     lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_DOTS);
     /* A label may be the deepest hit-test target; bubble its click to the row. */
@@ -1139,7 +1355,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     const char *brightness_text = "BRIGHTNESS";
 #endif
 
-    page->status_label = create_label(body, initial_status, &tab5_ui_zh_22,
+    page->status_label = create_label(body, initial_status, &tab5_ui_zh_28,
                                       lv_color_hex(0xC1D0E0));
     lv_obj_set_pos(page->status_label, 550, 16);
     lv_obj_set_width(page->status_label, body_width - 575);
@@ -1147,7 +1363,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
 
     create_wifi_button(body, 24, 16, 142, 44, scan_text, page, 0,
                        TAB5_UI_WIFI_ACTION_SCAN);
-    lv_obj_t *nearby_label = create_label(body, nearby_text, &tab5_ui_zh_22,
+    lv_obj_t *nearby_label = create_label(body, nearby_text, &tab5_ui_zh_28,
                                           lv_color_hex(0xC1D0E0));
     lv_obj_set_pos(nearby_label, 184, 25);
 
@@ -1193,7 +1409,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     page->wifi_remember_checkbox = lv_checkbox_create(body);
     lv_checkbox_set_text(page->wifi_remember_checkbox, remember_text);
     lv_obj_set_pos(page->wifi_remember_checkbox, 550, 233);
-    lv_obj_set_style_text_font(page->wifi_remember_checkbox, &tab5_ui_zh_22,
+    lv_obj_set_style_text_font(page->wifi_remember_checkbox, &tab5_ui_zh_28,
                                LV_PART_MAIN);
     lv_obj_set_style_text_color(page->wifi_remember_checkbox,
                                 lv_color_hex(0xC1D0E0), LV_PART_MAIN);
@@ -1211,7 +1427,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
 
     const lv_coord_t brightness_y = 332;
     lv_obj_t *brightness_title = create_label(body, brightness_text,
-                                               &tab5_ui_zh_22,
+                                               &tab5_ui_zh_28,
                                                lv_color_hex(0x91A7BF));
     lv_obj_set_pos(brightness_title, 24, brightness_y);
 #if CONFIG_TAB5_HMI_LANG_ZH_CN
@@ -1234,7 +1450,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     lv_obj_set_style_bg_color(page->brightness_slider,
                               lv_color_hex(page->accent_hex),
                               LV_PART_INDICATOR);
-    page->brightness_label = create_label(body, "", &tab5_ui_zh_22,
+    page->brightness_label = create_label(body, "", &tab5_ui_zh_28,
                                           lv_color_hex(0x91A7BF));
     lv_obj_set_pos(page->brightness_label, 430, brightness_y);
     char initial_brightness[16];
@@ -1298,7 +1514,7 @@ static void create_media_item_row(tab5_ui_page_t *page, size_t slot,
     context->page = page;
     context->token = item->token;
 
-    lv_obj_t *label = create_label(row, "", &tab5_ui_zh_22,
+    lv_obj_t *label = create_label(row, "", &tab5_ui_zh_28,
                                    lv_color_hex(0xE2E8F0));
     lv_obj_set_width(label, row_width - action_width - 28);
     lv_obj_align(label, LV_ALIGN_LEFT_MID, 12, 0);
@@ -1327,7 +1543,7 @@ static void create_media_item_row(tab5_ui_page_t *page, size_t slot,
     lv_obj_add_event_cb(action_button, dispatch_media_item, LV_EVENT_CLICKED,
                         context);
     lv_obj_t *action_label = create_label(action_button, action_text,
-                                          &tab5_ui_zh_22,
+                                          &tab5_ui_zh_28,
                                           lv_color_hex(0x0B1220));
     lv_obj_set_style_text_color(action_label, lv_color_hex(0xE2E8F0),
                                 LV_PART_MAIN | LV_STATE_PRESSED);
@@ -1349,10 +1565,10 @@ static void create_media_page_content(tab5_ui_page_t *page, lv_obj_t *body,
     const bool pictures = page->module_id == TAB5_UI_MODULE_PICTURES;
 
     page->status_label = create_label(body, "SD CARD NOT READY",
-                                      &tab5_ui_zh_22,
+                                      &tab5_ui_zh_28,
                                       lv_color_hex(0xC1D0E0));
     lv_obj_set_pos(page->status_label, 24, 18);
-    lv_obj_set_width(page->status_label, pictures ? 510 : 640);
+    lv_obj_set_width(page->status_label, body_width - 48);
     lv_label_set_long_mode(page->status_label, LV_LABEL_LONG_MODE_DOTS);
 
     create_media_button(body, 24, 78, 144, "SCAN", page, 0,
@@ -1373,7 +1589,11 @@ static void create_media_page_content(tab5_ui_page_t *page, lv_obj_t *body,
         lv_obj_center(page->picture_image);
         lv_image_set_inner_align(page->picture_image,
                                  LV_IMAGE_ALIGN_CONTAIN_DOWNSCALE);
-        ESP_LOGI(TAG, "PICTURE_PREVIEW_LAYOUT panel=%dx%d image=%dx%d",
+        lv_obj_set_clickable(page->picture_image, true);
+        lv_obj_add_event_cb(page->picture_image, toggle_picture_fullscreen,
+                            LV_EVENT_CLICKED, page);
+        ESP_LOGI(TAG,
+                 "PICTURE_PREVIEW_LAYOUT panel=%dx%d image=%dx%d clickable=1",
                  (int)preview_width, (int)preview_height,
                  (int)(preview_width - 24), (int)(preview_height - 24));
     } else {
@@ -1391,6 +1611,50 @@ static void create_media_page_content(tab5_ui_page_t *page, lv_obj_t *body,
              (int)lv_obj_get_height(page->media_list));
 }
 
+static void create_picture_fullscreen_overlay(lv_coord_t width,
+                                             lv_coord_t height)
+{
+    tab5_ui_page_t *page = NULL;
+    for (size_t i = 0; i < TAB5_UI_MODULE_COUNT; ++i) {
+        if (s_shell.pages[i].module_id == TAB5_UI_MODULE_PICTURES) {
+            page = &s_shell.pages[i];
+            break;
+        }
+    }
+    if (page == NULL || page->picture_image == NULL) {
+        return;
+    }
+
+    lv_obj_t *viewer = lv_obj_create(s_shell.root);
+    lv_obj_set_pos(viewer, 0, 0);
+    lv_obj_set_size(viewer, width, height);
+    lv_obj_set_scrollable(viewer, false);
+    lv_obj_set_style_bg_color(viewer, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(viewer, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(viewer, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(viewer, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(viewer, 0, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(viewer, 0, LV_PART_MAIN);
+    lv_obj_set_clickable(viewer, true);
+    lv_obj_add_event_cb(viewer, toggle_picture_fullscreen, LV_EVENT_CLICKED,
+                        page);
+    page->picture_fullscreen = viewer;
+
+    lv_obj_t *image = lv_image_create(viewer);
+    lv_obj_set_pos(image, 0, 0);
+    lv_obj_set_size(image, width, height);
+    lv_obj_set_clickable(image, false);
+    /* CENTER leaves scale/rotation under our control so the cover fit can
+     * follow the image's long edge instead of its decoded orientation. */
+    lv_image_set_inner_align(image, LV_IMAGE_ALIGN_CENTER);
+    page->picture_fullscreen_image = image;
+
+    lv_obj_set_hidden(viewer, true);
+    ESP_LOGI(TAG,
+             "PICTURE_FULLSCREEN_LAYOUT size=%dx%d align=center orientation=long-edge",
+             (int)width, (int)height);
+}
+
 static void create_module_page(tab5_ui_page_t *page, lv_coord_t width,
                                lv_coord_t height)
 {
@@ -1400,10 +1664,6 @@ static void create_module_page(tab5_ui_page_t *page, lv_coord_t width,
     lv_obj_set_hidden(view, true);
 
     create_back_button(view, page);
-
-    lv_obj_t *section = create_label(view, TAB5_UI_SECTION_LABEL, &tab5_ui_zh_22,
-                                     lv_color_hex(0x91A7BF));
-    lv_obj_align(section, LV_ALIGN_TOP_RIGHT, -48, 55);
 
     lv_obj_t *accent_bar = lv_obj_create(view);
     lv_obj_set_pos(accent_bar, 48, 143);
@@ -1496,6 +1756,10 @@ void tab5_ui_shell_create(lv_display_t *display)
     ESP_LOGI(TAG, "UI_FONT_GLYPH_PROBE codepoint=U+8F93 size22=%d size28=%d",
              has_glyph_22, has_glyph_28);
 
+#if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
+    add_lvgl_psram_heap();
+#endif
+
     s_shell.root = lv_display_get_screen_active(display);
     if (s_shell.root == NULL) {
         return;
@@ -1515,6 +1779,12 @@ void tab5_ui_shell_create(lv_display_t *display)
     for (size_t i = 0; i < TAB5_UI_MODULE_COUNT; ++i) {
         create_module_page(&s_shell.pages[i], width, height);
     }
+    /* This top-right overlay stays visible over the home screen and every
+     * module page. It is created last so it sits above the page views. */
+    create_system_status_panel(width);
+    /* Created after the status panel so the tapped picture covers the whole
+     * screen, including the status overlay and all page chrome. */
+    create_picture_fullscreen_overlay(width, height);
 }
 
 void tab5_ui_shell_set_module_selected_callback(
@@ -1775,7 +2045,7 @@ void tab5_ui_shell_set_wifi_access_points(
 #endif
             lv_obj_t *empty_label = create_label(page->wifi_ap_list,
                                                   empty_text,
-                                                  &tab5_ui_zh_22,
+                                                  &tab5_ui_zh_28,
                                                   lv_color_hex(0x91A7BF));
             lv_obj_center(empty_label);
         }
@@ -1835,15 +2105,15 @@ void tab5_ui_shell_set_media_items(tab5_ui_module_id_t module,
         if (display_count == 0 && scan_results_available) {
 #if CONFIG_TAB5_HMI_LANG_ZH_CN
             const char *empty_text = module == TAB5_UI_MODULE_MUSIC
-                                         ? "根目录无 WAV / OGG"
-                                         : "根目录无 JPG/JPEG";
+                                         ? "无 WAV / OGG"
+                                         : "无 JPG/JPEG";
 #else
             const char *empty_text = module == TAB5_UI_MODULE_MUSIC
-                                         ? "NO WAV/OGG FILES IN ROOT"
-                                         : "NO JPG/JPEG FILES IN ROOT";
+                                         ? "NO WAV/OGG FILES"
+                                         : "NO JPG/JPEG FILES";
 #endif
             lv_obj_t *empty_label = create_label(page->media_list, empty_text,
-                                                  &tab5_ui_zh_22,
+                                                  &tab5_ui_zh_28,
                                                   lv_color_hex(0x91A7BF));
             lv_obj_center(empty_label);
         }
@@ -1903,7 +2173,9 @@ bool tab5_ui_shell_show_picture(const lv_image_dsc_t *preview_image,
         return false;
     }
 
-    /* The decoder returns a complete RGB565 thumbnail, so LVGL can scale it. */
+    close_picture_fullscreen(page);
+
+    /* The decoder returns a complete RGB565 image, so LVGL can scale it. */
     lv_image_cache_drop(preview_image);
     page->picture_draw_trace_pending = true;
     lv_image_set_src(page->picture_image, preview_image);
@@ -1931,6 +2203,7 @@ void tab5_ui_shell_clear_picture(void)
         tab5_ui_page_t *page = &s_shell.pages[i];
         if (page->module_id == TAB5_UI_MODULE_PICTURES &&
             page->picture_image != NULL) {
+            close_picture_fullscreen(page);
             const void *old_source = lv_image_get_src(page->picture_image);
             if (old_source != NULL) {
                 lv_image_cache_drop(old_source);
@@ -1940,6 +2213,51 @@ void tab5_ui_shell_clear_picture(void)
             return;
         }
     }
+}
+
+void tab5_ui_shell_set_wifi_connected(bool connected)
+{
+    if (s_shell.system_wifi_label == NULL) {
+        return;
+    }
+    lv_obj_set_style_text_color(s_shell.system_wifi_label,
+                                lv_color_hex(connected ? 0x4ADE80 : 0x71839A),
+                                LV_PART_MAIN);
+    if (s_shell.system_wifi_off_label != NULL) {
+        lv_obj_set_hidden(s_shell.system_wifi_off_label, connected);
+    }
+}
+
+void tab5_ui_shell_set_battery_status(int percent, bool present)
+{
+    if (s_shell.system_battery_label == NULL) {
+        return;
+    }
+
+    char text[32];
+    uint32_t color_hex = 0x71839A;
+    if (present) {
+        if (percent < 0) {
+            percent = 0;
+        } else if (percent > 100) {
+            percent = 100;
+        }
+        (void)snprintf(text, sizeof(text), "%s %d%%",
+                       battery_symbol_for_percent(percent), percent);
+        if (percent <= 10) {
+            color_hex = 0xF87171;
+        } else if (percent <= 20) {
+            color_hex = 0xFACC15;
+        } else {
+            color_hex = 0xC1D0E0;
+        }
+    } else {
+        (void)snprintf(text, sizeof(text), "%s --",
+                       LV_SYMBOL_BATTERY_EMPTY);
+    }
+    lv_label_set_text(s_shell.system_battery_label, text);
+    lv_obj_set_style_text_color(s_shell.system_battery_label,
+                                lv_color_hex(color_hex), LV_PART_MAIN);
 }
 
 void tab5_ui_shell_set_touch_status(const char *text)

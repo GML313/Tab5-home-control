@@ -2,6 +2,8 @@
 
 #include "audio/tab5_xiaozhi_audio.h"
 #include "device_control/tab5_device_control.h"
+#include "media/media_service.h"
+#include "media/tab5_media_voice.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -12,6 +14,7 @@
 #include "esp_timer.h"
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
+#include "cJSON.h"
 #include "esp_xiaozhi_chat.h"
 #include "esp_xiaozhi_info.h"
 #include "freertos/FreeRTOS.h"
@@ -493,6 +496,256 @@ static esp_err_t robot_check_link_tool_callback(
     return result_err;
 }
 
+
+static esp_err_t music_list_tool_callback(
+    const esp_mcp_property_list_t *properties, esp_mcp_tool_result_t *result)
+{
+    (void)properties;
+    if (result == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const size_t count = tab5_media_voice_music_count();
+    ESP_LOGI(TAG, "MCP_TOOL_INVOKED name=tab5_music_list count=%u",
+             (unsigned)count);
+
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON_AddNumberToObject(root, "count", (double)count);
+    cJSON *tracks = cJSON_AddArrayToObject(root, "tracks");
+    if (tracks == NULL) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+
+    const size_t text_capacity = 96U + count * 280U;
+    char *text = malloc(text_capacity);
+    if (text == NULL) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+    int written = snprintf(text, text_capacity, "本地音乐共 %u 首",
+                           (unsigned)count);
+    size_t offset = written > 0 ? (size_t)written : 0U;
+    if (offset >= text_capacity) {
+        offset = text_capacity - 1U;
+    }
+    if (count == 0) {
+        (void)snprintf(&text[offset], text_capacity - offset,
+                       "。未找到 WAV/OGG/Opus 文件；请确认 SD/USB 已插入后重新进入小智页面。");
+    }
+    for (size_t i = 0; i < count; ++i) {
+        char label[256];
+        if (tab5_media_voice_music_label(i, label, sizeof(label)) != ESP_OK) {
+            continue;
+        }
+        cJSON *track = cJSON_CreateObject();
+        if (track == NULL) {
+            cJSON_Delete(root);
+            free(text);
+            return ESP_ERR_NO_MEM;
+        }
+        cJSON_AddNumberToObject(track, "index", (double)(i + 1U));
+        cJSON_AddStringToObject(track, "label", label);
+        cJSON_AddItemToArray(tracks, track);
+
+        const size_t remaining = text_capacity - offset;
+        written = snprintf(&text[offset], remaining, "\n%u. %s",
+                           (unsigned)(i + 1U), label);
+        if (written < 0) {
+            break;
+        }
+        if ((size_t)written >= remaining) {
+            offset = text_capacity - 1U;
+            break;
+        }
+        offset += (size_t)written;
+    }
+
+    char *structured = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (structured == NULL) {
+        free(text);
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t err =
+        esp_mcp_tool_result_set_structured_json(result, structured);
+    cJSON_free(structured);
+    if (err == ESP_OK) {
+        err = esp_mcp_tool_result_add_text(result, text);
+    }
+    free(text);
+    ESP_LOGI(TAG, "MCP_TOOL_RESULT name=tab5_music_list result=%s",
+             esp_err_to_name(err));
+    return err;
+}
+
+static esp_err_t music_play_tool_callback(
+    const esp_mcp_property_list_t *properties, esp_mcp_tool_result_t *result)
+{
+    if (properties == NULL || result == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const char *query =
+        esp_mcp_property_list_get_property_string(properties, "query");
+    const int index =
+        esp_mcp_property_list_get_property_int(properties, "index");
+    char title[TAB5_MEDIA_VOICE_TITLE_MAX];
+    size_t resolved_index = 0;
+    const esp_err_t err = tab5_media_voice_schedule_play(
+        index, query, title, sizeof(title), &resolved_index);
+    ESP_LOGI(TAG,
+             "MCP_TOOL_INVOKED name=tab5_music_play index=%d query_len=%u result=%s resolved=%u",
+             index, (unsigned)(query != NULL ? strlen(query) : 0U),
+             esp_err_to_name(err), (unsigned)resolved_index);
+    if (err != ESP_OK) {
+        (void)esp_mcp_tool_result_set_is_error(result, true);
+        if (err == ESP_ERR_NOT_FOUND) {
+            return esp_mcp_tool_result_add_text(
+                result,
+                "没有找到匹配的本地歌曲。请先调用 tab5_music_list 查看可用歌曲。");
+        }
+        if (err == ESP_ERR_INVALID_ARG) {
+            return esp_mcp_tool_result_add_text(
+                result,
+                "请提供 index（tab5_music_list 返回的 1 开始序号）或 query（歌名关键词）。");
+        }
+        return esp_mcp_tool_result_add_text(
+            result, "无法安排本地音乐播放。");
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON_AddBoolToObject(root, "queued", true);
+    cJSON_AddNumberToObject(root, "index", (double)resolved_index);
+    cJSON_AddStringToObject(root, "title", title);
+    char *structured = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (structured == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    char text[256];
+    (void)snprintf(text, sizeof(text),
+                   "已安排播放第 %u 首：%s。播放将在本次回复结束后开始。",
+                   (unsigned)resolved_index, title);
+    esp_err_t result_err =
+        esp_mcp_tool_result_set_structured_json(result, structured);
+    cJSON_free(structured);
+    if (result_err == ESP_OK) {
+        result_err = esp_mcp_tool_result_add_text(result, text);
+    }
+    ESP_LOGI(TAG, "MCP_TOOL_RESULT name=tab5_music_play result=%s",
+             esp_err_to_name(result_err));
+    return result_err;
+}
+
+static esp_err_t music_stop_tool_callback(
+    const esp_mcp_property_list_t *properties, esp_mcp_tool_result_t *result)
+{
+    (void)properties;
+    if (result == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const esp_err_t err = tab5_media_voice_schedule_stop();
+    ESP_LOGI(TAG, "MCP_TOOL_INVOKED name=tab5_music_stop result=%s",
+             esp_err_to_name(err));
+    if (err != ESP_OK) {
+        (void)esp_mcp_tool_result_set_is_error(result, true);
+        return esp_mcp_tool_result_add_text(
+            result, "当前没有正在播放的本地音乐。");
+    }
+    esp_err_t result_err = esp_mcp_tool_result_set_structured_json(
+        result, "{\"queued\":true,\"action\":\"stop\"}");
+    if (result_err == ESP_OK) {
+        result_err = esp_mcp_tool_result_add_text(
+            result, "将在本次回复结束后停止播放本地音乐。");
+    }
+    ESP_LOGI(TAG, "MCP_TOOL_RESULT name=tab5_music_stop result=%s",
+             esp_err_to_name(result_err));
+    return result_err;
+}
+
+static esp_err_t add_music_list_tool(esp_mcp_t *engine)
+{
+    esp_mcp_tool_t *tool = esp_mcp_tool_create_ex(
+        "tab5_music_list", "List Tab5 local music",
+        "列出 SD 卡和 USB 存储中扫描到的本地音乐（WAV/OGG/Opus），返回 1 开始的序号和名称。"
+        "用户要播放本地歌曲前先调用。最多返回 32 首。",
+        music_list_tool_callback);
+    if (tool == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    const esp_err_t err = esp_mcp_add_tool(engine, tool);
+    if (err != ESP_OK) {
+        (void)esp_mcp_tool_destroy(tool);
+    }
+    return err;
+}
+
+static esp_err_t add_music_play_tool(esp_mcp_t *engine)
+{
+    esp_mcp_tool_t *tool = esp_mcp_tool_create_ex(
+        "tab5_music_play", "Play Tab5 local music",
+        "播放 SD 卡或 USB 中的本地音乐。参数 index 为 tab5_music_list 返回的 1 开始序号，"
+        "query 为歌名关键词（二选一，index 优先）。播放会在本次回复结束后开始；"
+        "音乐播放时点击“开始聆听”会先暂停音乐，语音回合结束后自动继续。",
+        music_play_tool_callback);
+    if (tool == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_mcp_property_t *index = esp_mcp_property_create_with_int_and_range(
+        "index", 0, 0, MEDIA_BROWSER_MAX_ENTRIES);
+    esp_mcp_property_t *query =
+        esp_mcp_property_create_with_string("query", "");
+    if (index == NULL || query == NULL) {
+        if (index != NULL) {
+            (void)esp_mcp_property_destroy(index);
+        }
+        if (query != NULL) {
+            (void)esp_mcp_property_destroy(query);
+        }
+        (void)esp_mcp_tool_destroy(tool);
+        return ESP_ERR_NO_MEM;
+    }
+    (void)esp_mcp_property_set_max_length(query, 128);
+
+    esp_err_t err = esp_mcp_tool_add_property(tool, index);
+    if (err == ESP_OK) {
+        err = esp_mcp_tool_add_property(tool, query);
+    }
+    if (err != ESP_OK) {
+        (void)esp_mcp_property_destroy(index);
+        (void)esp_mcp_property_destroy(query);
+        (void)esp_mcp_tool_destroy(tool);
+        return err;
+    }
+    err = esp_mcp_add_tool(engine, tool);
+    if (err != ESP_OK) {
+        (void)esp_mcp_tool_destroy(tool);
+    }
+    return err;
+}
+
+static esp_err_t add_music_stop_tool(esp_mcp_t *engine)
+{
+    esp_mcp_tool_t *tool = esp_mcp_tool_create_ex(
+        "tab5_music_stop", "Stop Tab5 local music",
+        "停止当前由小智播放的本地音乐。", music_stop_tool_callback);
+    if (tool == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    const esp_err_t err = esp_mcp_add_tool(engine, tool);
+    if (err != ESP_OK) {
+        (void)esp_mcp_tool_destroy(tool);
+    }
+    return err;
+}
+
 static esp_err_t add_status_tool(esp_mcp_t *engine)
 {
     esp_mcp_tool_t *tool = esp_mcp_tool_create_ex(
@@ -630,6 +883,15 @@ static esp_err_t create_mcp_engine(esp_mcp_t **engine_out)
     if (err == ESP_OK) {
         err = add_robot_check_link_tool(engine);
     }
+    if (err == ESP_OK) {
+        err = add_music_list_tool(engine);
+    }
+    if (err == ESP_OK) {
+        err = add_music_play_tool(engine);
+    }
+    if (err == ESP_OK) {
+        err = add_music_stop_tool(engine);
+    }
     if (err != ESP_OK) {
         (void)esp_mcp_destroy(engine);
         return err;
@@ -653,6 +915,7 @@ static esp_err_t register_transport_events(void)
 
 static void fail_chat_start(esp_err_t error)
 {
+    tab5_media_voice_stop_all();
     esp_err_t cleanup_error = tab5_xiaozhi_audio_abort_session();
     if (cleanup_error == ESP_OK) {
         cleanup_error = tab5_xiaozhi_audio_release();
@@ -911,7 +1174,7 @@ static void process_audio_channel_opened(void)
              negotiated_audio.frame_duration);
     publish_state(TAB5_XIAOZHI_STATE_AUDIO_READY,
                   "audio channel and Opus codecs ready");
-    if (auto_conversation_get()) {
+    if (auto_conversation_get() && !tab5_media_voice_is_active()) {
         ESP_LOGI(TAG, "AUTO_LISTENING_TRIGGER reason=audio_ready");
         process_start_listening();
     }
@@ -934,9 +1197,26 @@ static void process_start_listening(void)
         return;
     }
 
+    bool music_paused = false;
+    if (tab5_media_voice_is_active()) {
+        const esp_err_t pause_err =
+            tab5_media_voice_pause_for_listening(&music_paused);
+        if (pause_err != ESP_OK || !music_paused) {
+            char detail[48];
+            (void)snprintf(detail, sizeof(detail), "music pause: %s",
+                           esp_err_to_name(pause_err));
+            publish_state(TAB5_XIAOZHI_STATE_FAILED, detail);
+            return;
+        }
+        ESP_LOGI(TAG, "LOCAL_MUSIC_PAUSED_FOR_LISTENING");
+    }
+
     esp_err_t err = esp_xiaozhi_chat_send_start_listening(
         s_chat_handle, ESP_XIAOZHI_CHAT_LISTENING_MODE_AUTO);
     if (err != ESP_OK) {
+        if (music_paused) {
+            tab5_media_voice_apply_after_turn();
+        }
         char detail[48];
         (void)snprintf(detail, sizeof(detail), "start listening: %s",
                        esp_err_to_name(err));
@@ -948,6 +1228,9 @@ static void process_start_listening(void)
     if (err != ESP_OK) {
         (void)esp_xiaozhi_chat_send_stop_listening(s_chat_handle);
         const esp_err_t cleanup_error = tab5_xiaozhi_audio_abort_session();
+        if (music_paused) {
+            tab5_media_voice_apply_after_turn();
+        }
         char detail[48];
         if (cleanup_error == ESP_OK) {
             (void)snprintf(detail, sizeof(detail), "audio device: %s",
@@ -988,6 +1271,9 @@ static void process_stop_listening(void)
     ESP_LOGI(TAG, "STOP_LISTENING_SENT code=%s", esp_err_to_name(err));
     if (err != ESP_OK) {
         const esp_err_t cleanup_error = tab5_xiaozhi_audio_abort_session();
+        if (cleanup_error == ESP_OK) {
+            tab5_media_voice_apply_after_turn();
+        }
         char detail[48];
         if (cleanup_error == ESP_OK) {
             (void)snprintf(detail, sizeof(detail), "stop listening: %s",
@@ -1172,12 +1458,13 @@ static void process_connect(void)
         return;
     }
     s_chat_started = true;
-    ESP_LOGI(TAG, "MCP_ENGINE_READY tools=4 transport=%s",
+    ESP_LOGI(TAG, "MCP_ENGINE_READY tools=7 transport=%s",
              has_mqtt ? "mqtt" : has_websocket ? "websocket" : "unconfigured");
 }
 
 static void process_disconnect(void)
 {
+    tab5_media_voice_stop_all();
     s_reopen_audio_after_goodbye = false;
     if (s_chat_handle == 0 || !s_chat_started) {
         const esp_err_t cleanup_error = tab5_xiaozhi_audio_release();
@@ -1231,6 +1518,7 @@ static void handle_chat_event(const xiaozhi_command_t *command)
         break;
     case COMMAND_TRANSPORT_DISCONNECTED:
         ESP_LOGW(TAG, "CHAT_TRANSPORT_DISCONNECTED");
+        tab5_media_voice_stop_all();
         auto_conversation_set(false);
         s_reopen_audio_after_goodbye = false;
         s_audio_channel_ready = false;
@@ -1317,18 +1605,27 @@ static void handle_chat_event(const xiaozhi_command_t *command)
                 (void)snprintf(detail, sizeof(detail), "playback stop: %s",
                                esp_err_to_name(finish_error));
                 publish_state(TAB5_XIAOZHI_STATE_FAILED, detail);
-            } else if (s_audio_channel_ready && s_chat_handle != 0 &&
-                       !esp_xiaozhi_chat_is_audio_channel_opened(
-                           s_chat_handle)) {
-                s_audio_channel_ready = false;
-                ESP_LOGI(TAG,
-                         "AUTO_LISTENING_SKIPPED reason=server_closed_audio_channel");
-            } else if (s_audio_channel_ready && auto_conversation_get()) {
-                ESP_LOGI(TAG, "AUTO_LISTENING_TRIGGER reason=tts_stopped");
-                process_start_listening();
-            } else if (s_audio_channel_ready) {
-                publish_state(TAB5_XIAOZHI_STATE_AUDIO_READY,
-                              "response complete; ready to listen");
+            } else {
+                if (tab5_media_voice_is_active()) {
+                    tab5_media_voice_apply_after_turn();
+                }
+                const bool music_active = tab5_media_voice_is_active();
+                if (s_audio_channel_ready && s_chat_handle != 0 &&
+                    !esp_xiaozhi_chat_is_audio_channel_opened(s_chat_handle)) {
+                    s_audio_channel_ready = false;
+                    ESP_LOGI(TAG,
+                             "AUTO_LISTENING_SKIPPED reason=server_closed_audio_channel");
+                } else if (s_audio_channel_ready && music_active) {
+                    publish_state(
+                        TAB5_XIAOZHI_STATE_AUDIO_READY,
+                        "local music active; tap listen to interrupt");
+                } else if (s_audio_channel_ready && auto_conversation_get()) {
+                    ESP_LOGI(TAG, "AUTO_LISTENING_TRIGGER reason=tts_stopped");
+                    process_start_listening();
+                } else if (s_audio_channel_ready) {
+                    publish_state(TAB5_XIAOZHI_STATE_AUDIO_READY,
+                                  "response complete; ready to listen");
+                }
             }
         }
         break;
@@ -1339,6 +1636,7 @@ static void handle_chat_event(const xiaozhi_command_t *command)
         process_stop_listening();
         break;
     case COMMAND_CHAT_ERROR: {
+        tab5_media_voice_stop_all();
         auto_conversation_set(false);
         ESP_LOGE(TAG, "CHAT_ERROR code=%s source=%s",
                  esp_err_to_name(command->error),

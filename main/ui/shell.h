@@ -162,4 +162,16 @@ void tab5_ui_shell_clear_picture(void);
  */
 void tab5_ui_shell_set_touch_status(const char *text);
 
+/**
+ * Update the top-right Wi-Fi connection icon. Call while holding the BSP LVGL
+ * lock. The disconnected state draws a gray icon with a small red cross.
+ */
+void tab5_ui_shell_set_wifi_connected(bool connected);
+
+/**
+ * Update the top-right battery icon and percentage. Call while holding the BSP
+ * LVGL lock. When present is false, the icon shows "--".
+ */
+void tab5_ui_shell_set_battery_status(int percent, bool present);
+
 #endif /* TAB5_UI_SHELL_H */

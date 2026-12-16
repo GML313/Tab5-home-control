@@ -15,9 +15,10 @@ idf_component_register(
         "fonts/tab5_ui_zh_28.c"
         "fonts/tab5_ui_zh_22.c"
         "robot/tab5_tonybot_service.c"
+        "power/tab5_battery_monitor.c"
         "network/sdio_rx_compat.c"
-    INCLUDE_DIRS "." "ui" "input" "device_control" "xiaozhi" "audio" "media" "network" "storage" "fonts" "robot"
-    REQUIRES m5stack_tab5 m5_tab5_keyboard_component lvgl esp_hosted esp_xiaozhi esp_audio_codec mcp-c-sdk esp_wifi esp_event esp_netif lwip nvs_flash usb_host_msc freertos heap esp_hw_support
+    INCLUDE_DIRS "." "ui" "input" "device_control" "xiaozhi" "audio" "media" "network" "storage" "fonts" "robot" "power"
+    REQUIRES m5stack_tab5 m5_tab5_keyboard_component lvgl esp_hosted esp_xiaozhi esp_audio_codec mcp-c-sdk esp_wifi esp_event esp_netif lwip nvs_flash usb_host_msc freertos heap esp_hw_support esp_driver_i2c cjson
 )
 
 # ESP-Hosted 3.1.0 + C6 firmware older than 2.12.0: keep the SDIO RX staging

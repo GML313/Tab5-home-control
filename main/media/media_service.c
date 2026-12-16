@@ -13,14 +13,18 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <strings.h>
 
 #include "bsp/m5stack_tab5.h"
 #include "esp_codec_dev.h"
+#include "esp_heap_caps.h"
 #include "esp_audio_dec_default.h"
 #include "esp_audio_simple_dec.h"
 #include "esp_audio_simple_dec_default.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "storage/usb_storage.h"
 
 #define WAV_SAMPLE_RATE_HZ       48000U
@@ -40,6 +44,8 @@ static int16_t s_wav_block[WAV_STREAM_BLOCK_BYTES / sizeof(int16_t)]
 static portMUX_TYPE s_player_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_player_active;
 static bool s_player_stop_requested;
+static bool s_player_pause_requested;
+static bool s_player_paused;
 
 typedef struct {
     uint32_t data_size;
@@ -210,6 +216,56 @@ static esp_err_t error_from_errno(int error_number)
     }
 }
 
+#define MEDIA_SCAN_MAX_PENDING_DIRS 1024U
+
+typedef struct media_scan_dir_node {
+    struct media_scan_dir_node *next;
+    char path[];
+} media_scan_dir_node_t;
+
+static bool media_scan_name_is_skipped(const char *name)
+{
+    if (name == NULL || name[0] == '.' || name[0] == '$') {
+        return true;
+    }
+    return strcasecmp(name, "System Volume Information") == 0;
+}
+
+static esp_err_t media_scan_queue_push(media_scan_dir_node_t **head,
+                                       media_scan_dir_node_t **tail,
+                                       size_t *pending,
+                                       const char *path)
+{
+    if (head == NULL || tail == NULL || pending == NULL || path == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (*pending >= MEDIA_SCAN_MAX_PENDING_DIRS) {
+        return ESP_ERR_NO_MEM;
+    }
+    const size_t path_size = strlen(path) + 1U;
+    if (path_size > MEDIA_PATH_MAX_LEN) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    media_scan_dir_node_t *node = heap_caps_malloc(
+        sizeof(*node) + path_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (node == NULL) {
+        node = malloc(sizeof(*node) + path_size);
+    }
+    if (node == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(node->path, path, path_size);
+    node->next = NULL;
+    if (*tail != NULL) {
+        (*tail)->next = node;
+    } else {
+        *head = node;
+    }
+    *tail = node;
+    ++*pending;
+    return ESP_OK;
+}
+
 esp_err_t media_browser_scan_directory(const char *directory,
                                        media_file_list_t *result)
 {
@@ -228,64 +284,127 @@ esp_err_t media_browser_scan_directory(const char *directory,
         return ESP_ERR_INVALID_STATE;
     }
 
-    DIR *dir = opendir(directory);
-    if (dir == NULL) {
-        return error_from_errno(errno);
+    media_scan_dir_node_t *head = NULL;
+    media_scan_dir_node_t *tail = NULL;
+    size_t pending = 0;
+    esp_err_t status =
+        media_scan_queue_push(&head, &tail, &pending, directory);
+    if (status != ESP_OK) {
+        return status;
     }
 
-    esp_err_t status = ESP_OK;
-    for (;;) {
-        errno = 0;
-        struct dirent *item = readdir(dir);
-        if (item == NULL) {
-            if (errno != 0) {
-                status = error_from_errno(errno);
+    bool stop = false;
+    bool first_directory = true;
+    while (head != NULL && !stop) {
+        media_scan_dir_node_t *node = head;
+        const bool is_root = first_directory;
+        first_directory = false;
+        const char *current_directory = node->path;
+
+        DIR *dir = opendir(current_directory);
+        if (dir == NULL) {
+            const esp_err_t open_err = error_from_errno(errno);
+            if (is_root) {
+                status = open_err;
+                stop = true;
+                ESP_LOGW(TAG, "Media root open failed: %s",
+                         esp_err_to_name(open_err));
+            } else {
+                ESP_LOGD(TAG, "Skipping unreadable media directory %s: %s",
+                         current_directory, esp_err_to_name(open_err));
             }
-            break;
+        } else {
+            for (;;) {
+                errno = 0;
+                struct dirent *item = readdir(dir);
+                if (item == NULL) {
+                    if (errno != 0) {
+                        const esp_err_t read_err = error_from_errno(errno);
+                        if (is_root) {
+                            status = read_err;
+                            stop = true;
+                        } else {
+                            ESP_LOGD(TAG,
+                                     "Skipping partially readable media directory %s: %s",
+                                     current_directory,
+                                     esp_err_to_name(read_err));
+                        }
+                    }
+                    break;
+                }
+
+                if (media_scan_name_is_skipped(item->d_name)) {
+                    continue;
+                }
+
+                char full_path[MEDIA_PATH_MAX_LEN];
+                const int path_length = snprintf(
+                    full_path, sizeof(full_path), "%s%s%s", current_directory,
+                    current_directory[strlen(current_directory) - 1] == '/'
+                        ? ""
+                        : "/",
+                    item->d_name);
+                if (path_length < 0 ||
+                    (size_t)path_length >= sizeof(full_path)) {
+                    result->truncated = true;
+                    continue;
+                }
+
+                struct stat file_status;
+                if (stat(full_path, &file_status) != 0) {
+                    continue;
+                }
+
+                if (S_ISDIR(file_status.st_mode)) {
+                    if (media_scan_queue_push(&head, &tail, &pending,
+                                              full_path) != ESP_OK) {
+                        result->truncated = true;
+                    }
+                    continue;
+                }
+
+                if (!S_ISREG(file_status.st_mode)) {
+                    continue;
+                }
+
+                bool supported = false;
+                const media_file_type_t file_type =
+                    supported_file_type(item->d_name, &supported);
+                if (!supported) {
+                    continue;
+                }
+
+                if (result->count == MEDIA_BROWSER_MAX_ENTRIES) {
+                    result->truncated = true;
+                    stop = true;
+                    break;
+                }
+
+                media_file_entry_t *entry =
+                    &result->entries[result->count++];
+                entry->type = file_type;
+                memcpy(entry->path, full_path, (size_t)path_length + 1U);
+            }
+
+            if (closedir(dir) != 0 && is_root && status == ESP_OK) {
+                status = error_from_errno(errno);
+                stop = true;
+            }
         }
 
-        if (strcmp(item->d_name, ".") == 0 ||
-            strcmp(item->d_name, "..") == 0) {
-            continue;
+        media_scan_dir_node_t *next = node->next;
+        head = next;
+        if (head == NULL) {
+            tail = NULL;
         }
-
-        bool supported = false;
-        const media_file_type_t file_type =
-            supported_file_type(item->d_name, &supported);
-        if (!supported) {
-            continue;
-        }
-
-        char full_path[MEDIA_PATH_MAX_LEN];
-        const int path_length = snprintf(full_path, sizeof(full_path),
-                                         "%s%s%s", directory,
-                                         directory[strlen(directory) - 1] == '/'
-                                             ? ""
-                                             : "/",
-                                         item->d_name);
-        if (path_length < 0 || (size_t)path_length >= sizeof(full_path)) {
-            result->truncated = true;
-            continue;
-        }
-
-        struct stat file_status;
-        if (stat(full_path, &file_status) != 0 ||
-            !S_ISREG(file_status.st_mode)) {
-            continue;
-        }
-
-        if (result->count == MEDIA_BROWSER_MAX_ENTRIES) {
-            result->truncated = true;
-            continue;
-        }
-
-        media_file_entry_t *entry = &result->entries[result->count++];
-        entry->type = file_type;
-        memcpy(entry->path, full_path, (size_t)path_length + 1);
+        free(node);
+        --pending;
     }
 
-    if (closedir(dir) != 0 && status == ESP_OK) {
-        status = error_from_errno(errno);
+    while (head != NULL) {
+        media_scan_dir_node_t *next = head->next;
+        free(head);
+        head = next;
     }
 
     qsort(result->entries, result->count, sizeof(result->entries[0]),
@@ -431,6 +550,8 @@ static bool claim_player(void)
     if (!s_player_active) {
         s_player_active = true;
         s_player_stop_requested = false;
+        s_player_pause_requested = false;
+        s_player_paused = false;
         claimed = true;
     }
     portEXIT_CRITICAL(&s_player_state_mux);
@@ -442,6 +563,8 @@ static void release_player(void)
     portENTER_CRITICAL(&s_player_state_mux);
     s_player_active = false;
     s_player_stop_requested = false;
+    s_player_pause_requested = false;
+    s_player_paused = false;
     portEXIT_CRITICAL(&s_player_state_mux);
 }
 
@@ -452,6 +575,40 @@ static bool player_stop_requested(void)
     stop_requested = s_player_stop_requested;
     portEXIT_CRITICAL(&s_player_state_mux);
     return stop_requested;
+}
+
+static bool player_pause_requested(void)
+{
+    bool pause_requested;
+    portENTER_CRITICAL(&s_player_state_mux);
+    pause_requested = s_player_pause_requested;
+    portEXIT_CRITICAL(&s_player_state_mux);
+    return pause_requested;
+}
+
+static void player_set_paused(bool paused)
+{
+    portENTER_CRITICAL(&s_player_state_mux);
+    s_player_paused = paused;
+    portEXIT_CRITICAL(&s_player_state_mux);
+}
+
+bool media_player_is_active(void)
+{
+    bool active;
+    portENTER_CRITICAL(&s_player_state_mux);
+    active = s_player_active;
+    portEXIT_CRITICAL(&s_player_state_mux);
+    return active;
+}
+
+bool media_player_is_paused(void)
+{
+    bool paused;
+    portENTER_CRITICAL(&s_player_state_mux);
+    paused = s_player_paused;
+    portEXIT_CRITICAL(&s_player_state_mux);
+    return paused;
 }
 
 esp_err_t media_wav_player_request_stop(void)
@@ -467,9 +624,192 @@ esp_err_t media_wav_player_request_stop(void)
     return result;
 }
 
-esp_err_t media_wav_player_play(const char *path, int volume)
+esp_err_t media_player_request_pause(void)
 {
-    if (path == NULL ||
+    esp_err_t result = ESP_OK;
+    portENTER_CRITICAL(&s_player_state_mux);
+    if (!s_player_active) {
+        result = ESP_ERR_INVALID_STATE;
+    } else {
+        s_player_pause_requested = true;
+    }
+    portEXIT_CRITICAL(&s_player_state_mux);
+    return result;
+}
+
+esp_err_t media_player_request_resume(void)
+{
+    esp_err_t result = ESP_OK;
+    portENTER_CRITICAL(&s_player_state_mux);
+    if (!s_player_active || !s_player_pause_requested) {
+        result = ESP_ERR_INVALID_STATE;
+    } else {
+        s_player_pause_requested = false;
+    }
+    portEXIT_CRITICAL(&s_player_state_mux);
+    return result;
+}
+
+esp_err_t media_player_wait_paused(uint32_t timeout_ms)
+{
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t timeout = pdMS_TO_TICKS(timeout_ms);
+    for (;;) {
+        bool paused;
+        bool active;
+        portENTER_CRITICAL(&s_player_state_mux);
+        paused = s_player_paused;
+        active = s_player_active;
+        portEXIT_CRITICAL(&s_player_state_mux);
+        if (paused) {
+            return ESP_OK;
+        }
+        if (!active) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        if ((xTaskGetTickCount() - start) >= timeout) {
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+}
+
+typedef struct {
+    SemaphoreHandle_t filesystem_mutex;
+    bool mutex_held;
+    esp_codec_dev_handle_t speaker;
+    bool speaker_open;
+    bool speaker_init_attempted;
+    bool audio_ready;
+    esp_codec_dev_sample_info_t sample_info;
+    int volume;
+} media_output_t;
+
+static bool player_lock_acquire(media_output_t *out)
+{
+    if (out->mutex_held) {
+        return true;
+    }
+    if (out->filesystem_mutex == NULL) {
+        return false;
+    }
+    while (!player_stop_requested()) {
+        if (xSemaphoreTake(out->filesystem_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            out->mutex_held = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void player_lock_release(media_output_t *out)
+{
+    if (out->mutex_held) {
+        out->mutex_held = false;
+        xSemaphoreGive(out->filesystem_mutex);
+    }
+}
+
+static esp_err_t player_speaker_close(media_output_t *out)
+{
+    esp_err_t result = ESP_OK;
+    if (out->speaker_open) {
+        if (esp_codec_dev_close(out->speaker) != ESP_CODEC_DEV_OK) {
+            result = ESP_FAIL;
+        }
+        out->speaker_open = false;
+    }
+    if (out->speaker != NULL) {
+        esp_codec_dev_delete(out->speaker);
+        out->speaker = NULL;
+    }
+    if (out->speaker_init_attempted) {
+        const esp_err_t amp_result =
+            bsp_feature_enable(BSP_FEATURE_SPEAKER, false);
+        if (amp_result != ESP_OK && result == ESP_OK) {
+            result = amp_result;
+        }
+        out->speaker_init_attempted = false;
+    }
+    return result;
+}
+
+static esp_err_t player_speaker_open(
+    media_output_t *out, const esp_codec_dev_sample_info_t *sample_info,
+    int volume)
+{
+    if (out->speaker_open) {
+        return ESP_OK;
+    }
+    if (sample_info != NULL) {
+        out->sample_info = *sample_info;
+        out->volume = volume;
+    }
+    out->speaker_init_attempted = true;
+    out->speaker = bsp_audio_codec_speaker_init();
+    if (out->speaker == NULL) {
+        return ESP_FAIL;
+    }
+    if (esp_codec_dev_open(out->speaker, &out->sample_info) !=
+        ESP_CODEC_DEV_OK) {
+        esp_codec_dev_delete(out->speaker);
+        out->speaker = NULL;
+        return ESP_FAIL;
+    }
+    out->speaker_open = true;
+    if (esp_codec_dev_set_out_vol(out->speaker, out->volume) !=
+        ESP_CODEC_DEV_OK) {
+        return ESP_FAIL;
+    }
+    out->audio_ready = true;
+    return ESP_OK;
+}
+
+/* Close the speaker and hand the shared filesystem/audio mutex to another
+ * owner while paused, then restore both before playback continues. */
+static bool player_handle_pause(media_output_t *out, esp_err_t *result)
+{
+    if (player_stop_requested()) {
+        return false;
+    }
+    if (!player_pause_requested()) {
+        return true;
+    }
+
+    const bool reopen_speaker = out->audio_ready;
+    const esp_err_t close_result = player_speaker_close(out);
+    if (close_result != ESP_OK) {
+        *result = close_result;
+        return false;
+    }
+    player_lock_release(out);
+    player_set_paused(true);
+    ESP_LOGI(TAG, "PLAYER_PAUSED");
+    while (player_pause_requested() && !player_stop_requested()) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    player_set_paused(false);
+    if (player_stop_requested()) {
+        return false;
+    }
+    if (!player_lock_acquire(out)) {
+        return false;
+    }
+    if (reopen_speaker) {
+        const esp_err_t open_result = player_speaker_open(out, NULL, 0);
+        if (open_result != ESP_OK) {
+            *result = open_result;
+            return false;
+        }
+    }
+    ESP_LOGI(TAG, "PLAYER_RESUMED");
+    return true;
+}
+
+esp_err_t media_wav_player_play(const char *path, int volume,
+                                SemaphoreHandle_t filesystem_mutex)
+{
+    if (path == NULL || filesystem_mutex == NULL ||
         (!path_is_under_mount(path, BSP_SD_MOUNT_POINT) &&
          !path_is_under_mount(path, STORAGE_USB_MOUNT_POINT)) ||
         strlen(path) >= MEDIA_PATH_MAX_LEN || volume < 0 || volume > 100) {
@@ -481,10 +821,15 @@ esp_err_t media_wav_player_play(const char *path, int volume)
 
     esp_err_t result = ESP_FAIL;
     FILE *file = NULL;
-    esp_codec_dev_handle_t speaker = NULL;
-    bool speaker_open = false;
-    bool speaker_init_attempted = false;
+    media_output_t output = {
+        .filesystem_mutex = filesystem_mutex,
+        .volume = volume,
+    };
 
+    if (!player_lock_acquire(&output)) {
+        result = player_stop_requested() ? ESP_OK : ESP_ERR_INVALID_STATE;
+        goto cleanup;
+    }
     if (!storage_mount_is_ready_for_path(path)) {
         result = ESP_ERR_INVALID_STATE;
         goto cleanup;
@@ -507,13 +852,6 @@ esp_err_t media_wav_player_play(const char *path, int volume)
         goto cleanup;
     }
 
-    speaker_init_attempted = true;
-    speaker = bsp_audio_codec_speaker_init();
-    if (speaker == NULL) {
-        result = ESP_FAIL;
-        goto cleanup;
-    }
-
     esp_codec_dev_sample_info_t sample_info = {
         .sample_rate = WAV_SAMPLE_RATE_HZ,
         .channel = WAV_CHANNELS,
@@ -521,13 +859,7 @@ esp_err_t media_wav_player_play(const char *path, int volume)
         .channel_mask = 0,
         .mclk_multiple = 0,
     };
-    if (esp_codec_dev_open(speaker, &sample_info) != ESP_CODEC_DEV_OK) {
-        result = ESP_FAIL;
-        goto cleanup;
-    }
-    speaker_open = true;
-
-    if (esp_codec_dev_set_out_vol(speaker, volume) != ESP_CODEC_DEV_OK) {
+    if (player_speaker_open(&output, &sample_info, volume) != ESP_OK) {
         result = ESP_FAIL;
         goto cleanup;
     }
@@ -535,7 +867,7 @@ esp_err_t media_wav_player_play(const char *path, int volume)
     result = ESP_OK;
     uint32_t remaining = data_info.data_size;
     while (remaining > 0) {
-        if (player_stop_requested()) {
+        if (!player_handle_pause(&output, &result)) {
             break;
         }
 
@@ -546,13 +878,13 @@ esp_err_t media_wav_player_play(const char *path, int volume)
             break;
         }
 
-        /* Avoid starting another block when stop was requested during the
-         * filesystem read. An in-progress codec write is bounded to 50 ms. */
-        if (player_stop_requested()) {
+        /* Avoid starting another block when stop/pause was requested during
+         * the filesystem read. An in-progress codec write is bounded to 50ms. */
+        if (!player_handle_pause(&output, &result)) {
             break;
         }
-        if (esp_codec_dev_write(speaker, s_wav_block, (int)block_size) !=
-            ESP_CODEC_DEV_OK) {
+        if (esp_codec_dev_write(output.speaker, s_wav_block,
+                                (int)block_size) != ESP_CODEC_DEV_OK) {
             result = ESP_FAIL;
             break;
         }
@@ -560,22 +892,10 @@ esp_err_t media_wav_player_play(const char *path, int volume)
     }
 
 cleanup:
-    if (speaker_open) {
-        if (esp_codec_dev_close(speaker) != ESP_CODEC_DEV_OK &&
-            result == ESP_OK) {
-            result = ESP_FAIL;
-        }
+    if (player_speaker_close(&output) != ESP_OK && result == ESP_OK) {
+        result = ESP_FAIL;
     }
-    if (speaker != NULL) {
-        esp_codec_dev_delete(speaker);
-    }
-    if (speaker_init_attempted) {
-        const esp_err_t amp_result =
-            bsp_feature_enable(BSP_FEATURE_SPEAKER, false);
-        if (amp_result != ESP_OK && result == ESP_OK) {
-            result = amp_result;
-        }
-    }
+    player_lock_release(&output);
     if (file != NULL && fclose(file) != 0 && result == ESP_OK) {
         result = ESP_FAIL;
     }
@@ -584,9 +904,10 @@ cleanup:
     return result;
 }
 
-esp_err_t media_ogg_player_play(const char *path, int volume)
+esp_err_t media_ogg_player_play(const char *path, int volume,
+                                SemaphoreHandle_t filesystem_mutex)
 {
-    if (path == NULL ||
+    if (path == NULL || filesystem_mutex == NULL ||
         (!path_is_under_mount(path, BSP_SD_MOUNT_POINT) &&
          !path_is_under_mount(path, STORAGE_USB_MOUNT_POINT)) ||
         strlen(path) >= MEDIA_PATH_MAX_LEN || volume < 0 || volume > 100) {
@@ -604,11 +925,16 @@ esp_err_t media_ogg_player_play(const char *path, int volume)
     esp_audio_simple_dec_handle_t decoder = NULL;
     bool audio_dec_registration_attempted = false;
     bool simple_dec_registration_attempted = false;
-    bool speaker_init_attempted = false;
-    bool speaker_open = false;
     bool decoded_audio = false;
-    esp_codec_dev_handle_t speaker = NULL;
+    media_output_t output = {
+        .filesystem_mutex = filesystem_mutex,
+        .volume = volume,
+    };
 
+    if (!player_lock_acquire(&output)) {
+        result = player_stop_requested() ? ESP_OK : ESP_ERR_INVALID_STATE;
+        goto cleanup;
+    }
     if (!storage_mount_is_ready_for_path(path)) {
         result = ESP_ERR_INVALID_STATE;
         goto cleanup;
@@ -655,7 +981,7 @@ esp_err_t media_ogg_player_play(const char *path, int volume)
 
     result = ESP_OK;
     for (;;) {
-        if (player_stop_requested()) {
+        if (!player_handle_pause(&output, &result)) {
             break;
         }
 
@@ -674,7 +1000,7 @@ esp_err_t media_ogg_player_play(const char *path, int volume)
             .eos = feof(file) != 0,
         };
         while (raw.len > 0) {
-            if (player_stop_requested()) {
+            if (!player_handle_pause(&output, &result)) {
                 break;
             }
 
@@ -724,12 +1050,6 @@ esp_err_t media_ogg_player_play(const char *path, int volume)
                         goto cleanup;
                     }
 
-                    speaker_init_attempted = true;
-                    speaker = bsp_audio_codec_speaker_init();
-                    if (speaker == NULL) {
-                        result = ESP_FAIL;
-                        goto cleanup;
-                    }
                     esp_codec_dev_sample_info_t sample_info = {
                         .sample_rate = audio_info.sample_rate,
                         .channel = audio_info.channel,
@@ -737,14 +1057,8 @@ esp_err_t media_ogg_player_play(const char *path, int volume)
                         .channel_mask = 0,
                         .mclk_multiple = 0,
                     };
-                    if (esp_codec_dev_open(speaker, &sample_info) !=
-                        ESP_CODEC_DEV_OK) {
-                        result = ESP_FAIL;
-                        goto cleanup;
-                    }
-                    speaker_open = true;
-                    if (esp_codec_dev_set_out_vol(speaker, volume) !=
-                        ESP_CODEC_DEV_OK) {
+                    if (player_speaker_open(&output, &sample_info, volume) !=
+                        ESP_OK) {
                         result = ESP_FAIL;
                         goto cleanup;
                     }
@@ -757,7 +1071,7 @@ esp_err_t media_ogg_player_play(const char *path, int volume)
                 }
 
                 if (frame.decoded_size > output_capacity ||
-                    esp_codec_dev_write(speaker, frame.buffer,
+                    esp_codec_dev_write(output.speaker, frame.buffer,
                                         (int)frame.decoded_size) !=
                         ESP_CODEC_DEV_OK) {
                     result = ESP_FAIL;
@@ -775,25 +1089,15 @@ esp_err_t media_ogg_player_play(const char *path, int volume)
         }
     }
 
-    if (result == ESP_OK && !decoded_audio) {
+    if (result == ESP_OK && !decoded_audio && !player_stop_requested()) {
         result = ESP_ERR_INVALID_SIZE;
     }
 
 cleanup:
-    if (speaker_open && esp_codec_dev_close(speaker) != ESP_CODEC_DEV_OK &&
-        result == ESP_OK) {
+    if (player_speaker_close(&output) != ESP_OK && result == ESP_OK) {
         result = ESP_FAIL;
     }
-    if (speaker != NULL) {
-        esp_codec_dev_delete(speaker);
-    }
-    if (speaker_init_attempted) {
-        const esp_err_t amp_result =
-            bsp_feature_enable(BSP_FEATURE_SPEAKER, false);
-        if (amp_result != ESP_OK && result == ESP_OK) {
-            result = amp_result;
-        }
-    }
+    player_lock_release(&output);
     if (decoder != NULL) {
         esp_audio_simple_dec_close(decoder);
     }

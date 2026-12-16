@@ -7,23 +7,30 @@
 #include "input/tab5_keyboard_input.h"
 #include "media/media_service.h"
 #include "media/picture_preview.h"
+#include "media/tab5_media_voice.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "network/tab5_network_probe.h"
+#include "power/tab5_battery_monitor.h"
 #include "robot/tab5_tonybot_service.h"
 #include "storage/sdcard_probe.h"
 #include "storage/usb_storage.h"
 #include "ui/shell.h"
 #include "xiaozhi/tab5_xiaozhi_service.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
 static const char *TAG = "TAB5_NATIVE";
 
+#define VOICE_MUSIC_TITLE_MAX 128
+#define PICTURE_DECODE_MAX_WIDTH 1280
+#define PICTURE_DECODE_MAX_HEIGHT 720
 #define AUDIO_DMA_HEAP_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT)
 
 static void log_audio_dma_heap(const char *stage)
@@ -86,8 +93,24 @@ static portMUX_TYPE s_storage_epoch_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_media_stop_requested;
 static QueueHandle_t s_keyboard_input_queue;
 
+/* Local music controlled by the Xiaozhi page. The playback task itself owns the
+ * shared filesystem mutex, so pausing releases the audio path for Xiaozhi. */
+static bool s_voice_music_playing;
+static bool s_media_playback_voice;
+static char s_voice_music_title[VOICE_MUSIC_TITLE_MAX];
+static bool s_voice_pending_play;
+static bool s_voice_pending_stop;
+static char s_voice_pending_path[MEDIA_PATH_MAX_LEN];
+static media_file_type_t s_voice_pending_type;
+static char s_voice_pending_title[VOICE_MUSIC_TITLE_MAX];
+static portMUX_TYPE s_voice_music_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_voice_prepare_started;
+static bool s_voice_connect_requested;
+static portMUX_TYPE s_voice_prepare_mux = portMUX_INITIALIZER_UNLOCKED;
+
 #define MEDIA_SCAN_TASK_STACK 8192
-#define MEDIA_PLAY_TASK_STACK 6144
+#define MEDIA_PLAY_TASK_STACK 16384
+#define VOICE_PREPARE_TASK_STACK 8192
 #define KEYBOARD_INPUT_QUEUE_LENGTH 8
 
 typedef struct {
@@ -150,6 +173,7 @@ static void keyboard_input_task(void *arg)
 #define STATUS_XIAOZHI_SPEAKING   "小智正在回复"
 #define STATUS_XIAOZHI_DISCONNECTED "小智已断开"
 #define STATUS_XIAOZHI_FAILED      "小智连接失败"
+#define STATUS_VOICE_MUSIC_PLAYING_FMT "正在播放: %s"
 #define STATUS_WIFI_STARTING      "Wi-Fi 启动中"
 #define STATUS_WIFI_READY         "Wi-Fi 已就绪，请扫描"
 #define STATUS_WIFI_SCANNING      "正在扫描 Wi-Fi"
@@ -208,6 +232,7 @@ static void keyboard_input_task(void *arg)
 #define STATUS_XIAOZHI_SPEAKING   "XIAOZHI IS SPEAKING"
 #define STATUS_XIAOZHI_DISCONNECTED "XIAOZHI DISCONNECTED"
 #define STATUS_XIAOZHI_FAILED      "XIAOZHI CONNECTION FAILED"
+#define STATUS_VOICE_MUSIC_PLAYING_FMT "PLAYING: %s"
 #define STATUS_WIFI_STARTING      "STARTING WI-FI"
 #define STATUS_WIFI_READY         "WI-FI READY - TAP SCAN"
 #define STATUS_WIFI_SCANNING      "SCANNING WI-FI"
@@ -250,12 +275,26 @@ static void keyboard_input_task(void *arg)
 #define STATUS_USB_FAILED         "USB DRIVE UNAVAILABLE"
 #endif
 
+static esp_err_t request_voice_connect(void);
+
 static void set_module_status(tab5_ui_module_id_t module, const char *text)
 {
     if (bsp_display_lock(portMAX_DELAY)) {
         tab5_ui_shell_set_module_status(module, text);
         bsp_display_unlock();
     }
+}
+
+static bool voice_music_snapshot_title(char *out, size_t out_size)
+{
+    bool playing;
+    portENTER_CRITICAL(&s_voice_music_mux);
+    playing = s_voice_music_playing;
+    if (playing && out != NULL && out_size > 0) {
+        (void)snprintf(out, out_size, "%s", s_voice_music_title);
+    }
+    portEXIT_CRITICAL(&s_voice_music_mux);
+    return playing && out != NULL && out_size > 0;
 }
 
 static bool xiaozhi_state_owns_voice_status(tab5_xiaozhi_state_t state)
@@ -367,6 +406,16 @@ static void on_xiaozhi_state_changed(tab5_xiaozhi_state_t state,
                                      const char *detail, void *user_data)
 {
     (void)user_data;
+    if (state == TAB5_XIAOZHI_STATE_AUDIO_READY) {
+        char title[VOICE_MUSIC_TITLE_MAX];
+        if (voice_music_snapshot_title(title, sizeof(title))) {
+            char status[VOICE_MUSIC_TITLE_MAX + 32];
+            (void)snprintf(status, sizeof(status),
+                           STATUS_VOICE_MUSIC_PLAYING_FMT, title);
+            set_module_status(TAB5_UI_MODULE_VOICE_ASSISTANT, status);
+            return;
+        }
+    }
     set_module_status(TAB5_UI_MODULE_VOICE_ASSISTANT,
                       xiaozhi_status_text(state, detail));
 }
@@ -836,7 +885,7 @@ static void on_voice_action(tab5_ui_voice_action_t action, void *user_data)
         ESP_LOGI(TAG,
                  "XIAOZHI_PAGE_ACTION action=reactivate result=queue state=%d",
                  (int)state);
-        err = tab5_xiaozhi_service_connect();
+        err = request_voice_connect();
     } else if (action == TAB5_UI_VOICE_ACTION_START_LISTENING) {
         err = tab5_xiaozhi_service_start_listening();
     } else {
@@ -959,6 +1008,22 @@ static bool path_is_under_mount(const char *path, const char *mount)
            (path[mount_length] == '\0' || path[mount_length] == '/');
 }
 
+static size_t utf8_prefix_length(const char *text, size_t max_bytes)
+{
+    if (text == NULL) {
+        return 0;
+    }
+    const size_t length = strlen(text);
+    if (length <= max_bytes) {
+        return length;
+    }
+    size_t cut = max_bytes;
+    while (cut > 0 && ((unsigned char)text[cut] & 0xC0U) == 0x80U) {
+        --cut;
+    }
+    return cut;
+}
+
 static void append_media_scan_results(const media_file_list_t *source)
 {
     if (source == NULL) {
@@ -1039,6 +1104,89 @@ static esp_err_t scan_media_sources(void)
     return sd_mount_result;
 }
 
+static esp_err_t request_voice_connect(void)
+{
+    bool prepared_deferred = false;
+    portENTER_CRITICAL(&s_voice_prepare_mux);
+    if (s_voice_prepare_started) {
+        s_voice_connect_requested = true;
+        prepared_deferred = true;
+    }
+    portEXIT_CRITICAL(&s_voice_prepare_mux);
+    if (prepared_deferred) {
+        ESP_LOGI(TAG, "XIAOZHI_CONNECT_DEFERRED reason=music_catalog_scan");
+        return ESP_OK;
+    }
+    return tab5_xiaozhi_service_connect();
+}
+
+static void voice_music_prepare_task(void *arg)
+{
+    (void)arg;
+    ESP_LOGI(TAG, "VOICE_MUSIC_PREPARE_STARTED");
+
+    /* A music/picture page scan may still be finishing its UI update. Let it
+     * release the catalog before this task replaces it. */
+    for (int i = 0; i < 300 && s_media_scan_started; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (s_hardware_path_mutex != NULL &&
+        xSemaphoreTake(s_hardware_path_mutex, portMAX_DELAY) == pdTRUE) {
+        const esp_err_t result = scan_media_sources();
+        xSemaphoreGive(s_hardware_path_mutex);
+        ESP_LOGI(TAG, "VOICE_MUSIC_PREPARE result=%s songs=%u",
+                 esp_err_to_name(result),
+                 (unsigned)tab5_media_voice_music_count());
+    }
+
+    bool should_connect;
+    portENTER_CRITICAL(&s_voice_prepare_mux);
+    s_voice_prepare_started = false;
+    should_connect = s_voice_connect_requested;
+    s_voice_connect_requested = false;
+    portEXIT_CRITICAL(&s_voice_prepare_mux);
+
+    if (should_connect && voice_page_is_active()) {
+        const esp_err_t err = tab5_xiaozhi_service_connect();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Xiaozhi connect after music scan failed: %s",
+                     esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "XIAOZHI_PAGE_ACTION action=enter_auto_connect");
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+static void start_voice_music_prepare(void)
+{
+    bool already_started;
+    portENTER_CRITICAL(&s_voice_prepare_mux);
+    already_started = s_voice_prepare_started;
+    s_voice_connect_requested = true;
+    if (!already_started) {
+        s_voice_prepare_started = true;
+    }
+    portEXIT_CRITICAL(&s_voice_prepare_mux);
+    if (already_started) {
+        return;
+    }
+
+    if (xTaskCreateWithCaps(voice_music_prepare_task,
+                            "tab5_voice_prep", VOICE_PREPARE_TASK_STACK,
+                            NULL, 5, NULL,
+                            MALLOC_CAP_SPIRAM) != pdPASS) {
+        portENTER_CRITICAL(&s_voice_prepare_mux);
+        s_voice_prepare_started = false;
+        s_voice_connect_requested = false;
+        portEXIT_CRITICAL(&s_voice_prepare_mux);
+        ESP_LOGE(TAG, "Could not create voice music prepare task");
+        if (voice_page_is_active()) {
+            (void)tab5_xiaozhi_service_connect();
+        }
+    }
+}
+
 static void media_scan_task(void *arg)
 {
     const tab5_ui_module_id_t module =
@@ -1077,9 +1225,11 @@ static void media_scan_task(void *arg)
                                          entry->path, BSP_SD_MOUNT_POINT)
                                          ? "[SD] "
                                          : "[USB] ";
+                const char *base = media_file_basename(entry);
+                const size_t base_length = utf8_prefix_length(base, 248);
                 (void)snprintf(s_media_ui_labels[item_count],
-                               sizeof(s_media_ui_labels[item_count]), "%s%.248s",
-                               source, media_file_basename(entry));
+                               sizeof(s_media_ui_labels[item_count]),
+                               "%s%.*s", source, (int)base_length, base);
                 s_media_ui_items[item_count].label =
                     s_media_ui_labels[item_count];
                 s_media_ui_items[item_count].token = i;
@@ -1166,22 +1316,79 @@ static bool media_stop_requested(void)
     return stop_requested;
 }
 
+static void media_playback_task(void *arg);
+
+static esp_err_t start_media_playback(const char *path,
+                                      media_file_type_t type,
+                                      bool from_voice,
+                                      const char *voice_title)
+{
+    if (path == NULL || path[0] == '\0' ||
+        strlen(path) >= sizeof(s_media_play_path)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_media_playback_started || s_media_scan_started) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    memcpy(s_media_play_path, path, strlen(path) + 1U);
+    s_media_play_type = type;
+    set_media_stop_requested(false);
+    s_media_playback_started = true;
+    portENTER_CRITICAL(&s_voice_music_mux);
+    s_media_playback_voice = from_voice;
+    s_voice_music_playing = from_voice;
+    if (from_voice) {
+        (void)snprintf(s_voice_music_title, sizeof(s_voice_music_title), "%s",
+                       voice_title != NULL ? voice_title : "");
+    } else {
+        s_voice_music_title[0] = '\0';
+    }
+    portEXIT_CRITICAL(&s_voice_music_mux);
+
+    if (xTaskCreateWithCaps(media_playback_task, "tab5_media_play",
+                            MEDIA_PLAY_TASK_STACK, NULL, 5, NULL,
+                            MALLOC_CAP_SPIRAM) != pdPASS) {
+        s_media_playback_started = false;
+        portENTER_CRITICAL(&s_voice_music_mux);
+        s_media_playback_voice = false;
+        s_voice_music_playing = false;
+        s_voice_music_title[0] = '\0';
+        portEXIT_CRITICAL(&s_voice_music_mux);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
 static void media_playback_task(void *arg)
 {
     (void)arg;
     esp_err_t result = ESP_ERR_INVALID_STATE;
+    char play_path[MEDIA_PATH_MAX_LEN];
+    memcpy(play_path, s_media_play_path, sizeof(play_path));
+    const media_file_type_t play_type = s_media_play_type;
 
-    if (s_hardware_path_mutex != NULL &&
-        xSemaphoreTake(s_hardware_path_mutex, portMAX_DELAY) == pdTRUE) {
-        result = media_stop_requested()
-                     ? ESP_OK
-                     : s_media_play_type == MEDIA_FILE_TYPE_OGG
-                           ? media_ogg_player_play(s_media_play_path,
-                                                   MEDIA_WAV_DEFAULT_VOLUME)
-                           : media_wav_player_play(s_media_play_path,
-                                                   MEDIA_WAV_DEFAULT_VOLUME);
-        xSemaphoreGive(s_hardware_path_mutex);
+    if (!media_stop_requested() && s_hardware_path_mutex != NULL) {
+        result = play_type == MEDIA_FILE_TYPE_OGG
+                     ? media_ogg_player_play(play_path,
+                                             MEDIA_WAV_DEFAULT_VOLUME,
+                                             s_hardware_path_mutex)
+                     : media_wav_player_play(play_path,
+                                             MEDIA_WAV_DEFAULT_VOLUME,
+                                             s_hardware_path_mutex);
+    } else if (media_stop_requested()) {
+        result = ESP_OK;
     }
+
+    bool voice_playback = false;
+    portENTER_CRITICAL(&s_voice_music_mux);
+    voice_playback = s_media_playback_voice;
+    if (voice_playback) {
+        s_media_playback_voice = false;
+        s_voice_music_playing = false;
+        s_voice_music_title[0] = '\0';
+    }
+    portEXIT_CRITICAL(&s_voice_music_mux);
 
     if (bsp_display_lock(portMAX_DELAY)) {
         s_media_playback_started = false;
@@ -1191,13 +1398,21 @@ static void media_playback_task(void *arg)
                                     ? STATUS_MEDIA_PLAY_STOPPED
                                     : STATUS_MEDIA_PLAY_DONE)
                              : STATUS_MEDIA_PLAY_FAILED);
+        if (voice_playback && voice_page_is_active() &&
+            tab5_xiaozhi_service_get_state() ==
+                TAB5_XIAOZHI_STATE_AUDIO_READY) {
+            tab5_ui_shell_set_module_status(
+                TAB5_UI_MODULE_VOICE_ASSISTANT, STATUS_XIAOZHI_AUDIO_READY);
+        }
         bsp_display_unlock();
     }
 
-    ESP_LOGI(TAG, "MEDIA_PLAYBACK_FINISHED type=%s result=%s path=%s",
-             s_media_play_type == MEDIA_FILE_TYPE_OGG ? "OGG" : "WAV",
-             esp_err_to_name(result), s_media_play_path);
-    vTaskDelete(NULL);
+    ESP_LOGI(TAG,
+             "MEDIA_PLAYBACK_FINISHED type=%s result=%s stack_hwm=%u path=%s",
+             play_type == MEDIA_FILE_TYPE_OGG ? "OGG" : "WAV",
+             esp_err_to_name(result),
+             (unsigned)uxTaskGetStackHighWaterMark(NULL), play_path);
+    vTaskDeleteWithCaps(NULL);
 }
 
 static void on_media_event(tab5_ui_module_id_t module,
@@ -1235,8 +1450,11 @@ static void on_media_event(tab5_ui_module_id_t module,
     if (module == TAB5_UI_MODULE_PICTURES &&
         entry->type == MEDIA_FILE_TYPE_JPEG) {
         tab5_picture_preview_t next_preview = {0};
+        /* Decode once at the 1280x720 UI canvas size so the fullscreen
+         * viewer has real detail while the preview scales it down. */
         const esp_err_t decode_result = tab5_picture_preview_decode(
-            entry->path, 782, 294, &next_preview);
+            entry->path, PICTURE_DECODE_MAX_WIDTH,
+            PICTURE_DECODE_MAX_HEIGHT, &next_preview);
         if (decode_result != ESP_OK) {
             /* UI callbacks already run with the BSP display lock held. */
             tab5_ui_shell_set_module_status(TAB5_UI_MODULE_PICTURES,
@@ -1303,16 +1521,304 @@ static void on_media_event(tab5_ui_module_id_t module,
         return;
     }
 
-    memcpy(s_media_play_path, entry->path, strlen(entry->path) + 1);
-    s_media_play_type = entry->type;
-    set_media_stop_requested(false);
-    s_media_playback_started = true;
-    tab5_ui_shell_set_module_status(module, STATUS_MEDIA_PLAYING);
-    if (xTaskCreate(media_playback_task, "tab5_media_play",
-                    MEDIA_PLAY_TASK_STACK, NULL, 5, NULL) != pdPASS) {
-        s_media_playback_started = false;
+    if (start_media_playback(entry->path, entry->type, false, NULL) !=
+        ESP_OK) {
         tab5_ui_shell_set_module_status(module, STATUS_TASK_FAILED);
         ESP_LOGE(TAG, "Could not create media playback task");
+        return;
+    }
+    tab5_ui_shell_set_module_status(module, STATUS_MEDIA_PLAYING);
+}
+
+
+static const media_file_entry_t *voice_music_entry_at(size_t music_index)
+{
+    size_t seen = 0;
+    for (size_t i = 0; i < s_media_file_list.count; ++i) {
+        const media_file_entry_t *entry = &s_media_file_list.entries[i];
+        if (entry->type != MEDIA_FILE_TYPE_WAV &&
+            entry->type != MEDIA_FILE_TYPE_OGG) {
+            continue;
+        }
+        if (seen == music_index) {
+            return entry;
+        }
+        ++seen;
+    }
+    return NULL;
+}
+
+static bool text_contains_casefold(const char *text, const char *needle)
+{
+    if (text == NULL || needle == NULL) {
+        return false;
+    }
+    const size_t needle_length = strlen(needle);
+    if (needle_length == 0) {
+        return true;
+    }
+    for (const char *start = text; *start != '\0'; ++start) {
+        size_t matched = 0;
+        while (matched < needle_length && start[matched] != '\0' &&
+               tolower((unsigned char)start[matched]) ==
+                   tolower((unsigned char)needle[matched])) {
+            ++matched;
+        }
+        if (matched == needle_length) {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t tab5_media_voice_music_count(void)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < s_media_file_list.count; ++i) {
+        const media_file_type_t type = s_media_file_list.entries[i].type;
+        if (type == MEDIA_FILE_TYPE_WAV || type == MEDIA_FILE_TYPE_OGG) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+esp_err_t tab5_media_voice_music_label(size_t index, char *out,
+                                       size_t out_size)
+{
+    if (out == NULL || out_size == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    out[0] = '\0';
+    const media_file_entry_t *entry = voice_music_entry_at(index);
+    if (entry == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    const char *source =
+        path_is_under_mount(entry->path, BSP_SD_MOUNT_POINT) ? "[SD] "
+                                                             : "[USB] ";
+    const char *base = media_file_basename(entry);
+    const size_t source_length = strlen(source);
+    const size_t base_limit =
+        out_size > source_length + 1U ? out_size - source_length - 1U : 0U;
+    const size_t base_length = utf8_prefix_length(base, base_limit);
+    (void)snprintf(out, out_size, "%s%.*s", source, (int)base_length, base);
+    return ESP_OK;
+}
+
+esp_err_t tab5_media_voice_schedule_play(int index, const char *query,
+                                         char *title, size_t title_size,
+                                         size_t *resolved_index)
+{
+    if (title == NULL || title_size == 0 || resolved_index == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    title[0] = '\0';
+    *resolved_index = 0;
+
+    const media_file_entry_t *match = NULL;
+    size_t match_index = 0;
+    if (index > 0) {
+        match_index = (size_t)index - 1U;
+        match = voice_music_entry_at(match_index);
+    } else if (query != NULL && query[0] != '\0') {
+        size_t seen = 0;
+        for (size_t i = 0; i < s_media_file_list.count; ++i) {
+            const media_file_entry_t *entry = &s_media_file_list.entries[i];
+            if (entry->type != MEDIA_FILE_TYPE_WAV &&
+                entry->type != MEDIA_FILE_TYPE_OGG) {
+                continue;
+            }
+            if (text_contains_casefold(media_file_basename(entry), query)) {
+                match = entry;
+                match_index = seen;
+                break;
+            }
+            ++seen;
+        }
+    } else {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (match == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    const char *name = media_file_basename(match);
+    const size_t title_length = utf8_prefix_length(name, title_size - 1U);
+    memcpy(title, name, title_length);
+    title[title_length] = '\0';
+    portENTER_CRITICAL(&s_voice_music_mux);
+    s_voice_pending_play = true;
+    s_voice_pending_stop = false;
+    memcpy(s_voice_pending_path, match->path, strlen(match->path) + 1U);
+    s_voice_pending_type = match->type;
+    const size_t pending_title_length =
+        utf8_prefix_length(name, sizeof(s_voice_pending_title) - 1U);
+    memcpy(s_voice_pending_title, name, pending_title_length);
+    s_voice_pending_title[pending_title_length] = '\0';
+    portEXIT_CRITICAL(&s_voice_music_mux);
+    *resolved_index = match_index + 1U;
+    ESP_LOGI(TAG, "VOICE_MUSIC_QUEUED index=%u title=%s type=%s",
+             (unsigned)*resolved_index, name,
+             match->type == MEDIA_FILE_TYPE_OGG ? "OGG" : "WAV");
+    return ESP_OK;
+}
+
+esp_err_t tab5_media_voice_schedule_stop(void)
+{
+    if (!tab5_media_voice_is_active()) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    portENTER_CRITICAL(&s_voice_music_mux);
+    s_voice_pending_stop = true;
+    s_voice_pending_play = false;
+    s_voice_pending_path[0] = '\0';
+    s_voice_pending_title[0] = '\0';
+    portEXIT_CRITICAL(&s_voice_music_mux);
+    ESP_LOGI(TAG, "VOICE_MUSIC_STOP_QUEUED");
+    return ESP_OK;
+}
+
+static void stop_media_playback_and_wait(void)
+{
+    set_media_stop_requested(true);
+    (void)media_wav_player_request_stop();
+    const TickType_t start = xTaskGetTickCount();
+    for (;;) {
+        bool voice_playing;
+        portENTER_CRITICAL(&s_voice_music_mux);
+        voice_playing = s_voice_music_playing;
+        portEXIT_CRITICAL(&s_voice_music_mux);
+        if (!voice_playing && !s_media_playback_started) {
+            break;
+        }
+        if ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(2000)) {
+            ESP_LOGW(TAG, "MEDIA_PLAYBACK_STOP_TIMEOUT voice_playing=%d started=%d",
+                     voice_playing, s_media_playback_started);
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+bool tab5_media_voice_is_active(void)
+{
+    bool active;
+    portENTER_CRITICAL(&s_voice_music_mux);
+    active = s_voice_pending_play || s_voice_pending_stop ||
+             s_voice_music_playing;
+    portEXIT_CRITICAL(&s_voice_music_mux);
+    return active;
+}
+
+esp_err_t tab5_media_voice_pause_for_listening(bool *paused)
+{
+    if (paused == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *paused = false;
+
+    bool voice_playing;
+    char title[VOICE_MUSIC_TITLE_MAX];
+    portENTER_CRITICAL(&s_voice_music_mux);
+    voice_playing = s_voice_music_playing;
+    (void)snprintf(title, sizeof(title), "%s", s_voice_music_title);
+    portEXIT_CRITICAL(&s_voice_music_mux);
+    if (!voice_playing) {
+        return tab5_media_voice_is_active() ? ESP_ERR_INVALID_STATE : ESP_OK;
+    }
+
+    for (int i = 0; i < 100 && !media_player_is_active(); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (!media_player_is_active()) {
+        return ESP_OK;
+    }
+    if (media_player_is_paused()) {
+        *paused = true;
+        return ESP_OK;
+    }
+    esp_err_t err = media_player_request_pause();
+    if (err != ESP_OK) {
+        return media_player_is_active() ? err : ESP_OK;
+    }
+    err = media_player_wait_paused(1500);
+    if (err == ESP_ERR_INVALID_STATE) {
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "LOCAL_MUSIC_PAUSE_FAILED result=%s",
+                 esp_err_to_name(err));
+        return err;
+    }
+    *paused = true;
+    ESP_LOGI(TAG, "LOCAL_MUSIC_PAUSED title=%s", title);
+    return ESP_OK;
+}
+
+void tab5_media_voice_apply_after_turn(void)
+{
+    bool pending_play;
+    bool pending_stop;
+    char path[MEDIA_PATH_MAX_LEN];
+    media_file_type_t type;
+    char title[VOICE_MUSIC_TITLE_MAX];
+    portENTER_CRITICAL(&s_voice_music_mux);
+    pending_play = s_voice_pending_play;
+    pending_stop = s_voice_pending_stop;
+    (void)snprintf(path, sizeof(path), "%s", s_voice_pending_path);
+    type = s_voice_pending_type;
+    (void)snprintf(title, sizeof(title), "%s", s_voice_pending_title);
+    s_voice_pending_play = false;
+    s_voice_pending_stop = false;
+    s_voice_pending_path[0] = '\0';
+    s_voice_pending_title[0] = '\0';
+    portEXIT_CRITICAL(&s_voice_music_mux);
+
+    if (pending_play) {
+        stop_media_playback_and_wait();
+        const esp_err_t err =
+            start_media_playback(path, type, true, title);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "VOICE_MUSIC_START_FAILED result=%s title=%s",
+                     esp_err_to_name(err), title);
+        } else {
+            ESP_LOGI(TAG, "VOICE_MUSIC_STARTED title=%s", title);
+        }
+        return;
+    }
+    if (pending_stop) {
+        stop_media_playback_and_wait();
+        ESP_LOGI(TAG, "VOICE_MUSIC_STOPPED");
+        return;
+    }
+
+    bool voice_playing;
+    portENTER_CRITICAL(&s_voice_music_mux);
+    voice_playing = s_voice_music_playing;
+    portEXIT_CRITICAL(&s_voice_music_mux);
+    if (voice_playing && media_player_is_active() &&
+        media_player_is_paused()) {
+        const esp_err_t err = media_player_request_resume();
+        ESP_LOGI(TAG, "LOCAL_MUSIC_RESUMED result=%s",
+                 esp_err_to_name(err));
+    }
+}
+
+void tab5_media_voice_stop_all(void)
+{
+    bool voice_playing;
+    portENTER_CRITICAL(&s_voice_music_mux);
+    s_voice_pending_play = false;
+    s_voice_pending_stop = false;
+    s_voice_pending_path[0] = '\0';
+    s_voice_pending_title[0] = '\0';
+    voice_playing = s_voice_music_playing;
+    portEXIT_CRITICAL(&s_voice_music_mux);
+    if (voice_playing) {
+        set_media_stop_requested(true);
+        (void)media_wav_player_request_stop();
+        ESP_LOGI(TAG, "LOCAL_MUSIC_STOP_REQUESTED");
     }
 }
 
@@ -1380,6 +1886,7 @@ static void on_module_selected(tab5_ui_module_id_t module, bool opened,
     if (!opened) {
         if (module == TAB5_UI_MODULE_VOICE_ASSISTANT) {
             voice_page_set_active(false);
+            tab5_media_voice_stop_all();
         }
         if (module == TAB5_UI_MODULE_DEVICE_CONTROL) {
             robot_page_set_active(false);
@@ -1428,12 +1935,7 @@ static void on_module_selected(tab5_ui_module_id_t module, bool opened,
             tab5_ui_shell_set_module_status(
                 TAB5_UI_MODULE_VOICE_ASSISTANT, status);
         }
-        ESP_LOGI(TAG, "XIAOZHI_PAGE_ACTION action=enter_auto_connect");
-        const esp_err_t err = tab5_xiaozhi_service_connect();
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Xiaozhi page auto-connect queue failed: %s",
-                     esp_err_to_name(err));
-        }
+        start_voice_music_prepare();
         return;
     }
 
@@ -1473,6 +1975,62 @@ static void on_module_selected(tab5_ui_module_id_t module, bool opened,
     }
     if (ensure_network_service_started() != ESP_OK) {
         return;
+    }
+}
+
+static void system_status_task(void *arg)
+{
+    (void)arg;
+
+    const bool battery_ready =
+        tab5_battery_monitor_init() == ESP_OK;
+    bool last_wifi_connected = false;
+    bool last_battery_present = false;
+    int last_battery_percent = -1;
+    int last_battery_pack_mv = -1;
+    int last_battery_shunt_uv = 0;
+
+    for (;;) {
+        const bool wifi_connected =
+            tab5_network_service_get_state() ==
+            TAB5_NETWORK_STATE_CONNECTED;
+        tab5_battery_status_t battery = {0};
+        if (battery_ready) {
+            const esp_err_t err = tab5_battery_monitor_read(&battery);
+            if (err != ESP_OK) {
+                battery.present = false;
+                battery.percent = 0;
+                battery.pack_mv = 0;
+                battery.shunt_uv = 0;
+                battery.current_ma = 0;
+            }
+        }
+
+        if (wifi_connected != last_wifi_connected ||
+            battery.present != last_battery_present ||
+            battery.percent != last_battery_percent ||
+            battery.pack_mv != last_battery_pack_mv ||
+            battery.shunt_uv != last_battery_shunt_uv) {
+            ESP_LOGI(TAG,
+                     "SYSTEM_STATUS wifi=%d battery_present=%d battery_percent=%d pack_mv=%d shunt_uv=%d current_ma=%d",
+                     wifi_connected, battery.present, battery.percent,
+                     battery.pack_mv, battery.shunt_uv,
+                     battery.current_ma);
+            last_wifi_connected = wifi_connected;
+            last_battery_present = battery.present;
+            last_battery_percent = battery.percent;
+            last_battery_pack_mv = battery.pack_mv;
+            last_battery_shunt_uv = battery.shunt_uv;
+        }
+
+        if (bsp_display_lock(portMAX_DELAY)) {
+            tab5_ui_shell_set_wifi_connected(wifi_connected);
+            tab5_ui_shell_set_battery_status(battery.percent,
+                                             battery.present);
+            bsp_display_unlock();
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
 
@@ -1551,6 +2109,11 @@ void app_main(void)
                           STATUS_ROBOT_SERVICE_FAILED);
     }
 
+    if (xTaskCreateWithCaps(system_status_task, "tab5_status", 6144, NULL,
+                            4, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+        ESP_LOGW(TAG, "Could not start battery and Wi-Fi status task");
+    }
+
     ESP_ERROR_CHECK(bsp_display_backlight_on());
     ESP_LOGI(TAG, "BSP_DISPLAY_STARTED resolution=%dx%d ui_language=%s",
              (int)width, (int)height,
@@ -1594,5 +2157,6 @@ void app_main(void)
         ESP_LOGW(TAG,
                  "Official Tab5 keyboard unavailable; touchscreen keyboard remains enabled");
     }
+
 
 }

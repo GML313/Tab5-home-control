@@ -1,5 +1,8 @@
 # Windows build environment
 
+> Historical engineering log (last content update before 2026-12-16). It records earlier setup and incident history and contains absolute paths from the original workspace.
+> Current build instructions are in the repository README and use the repo-local `build-tab5.ps1`. `tools/idf-env.ps1` now resolves ESP-IDF from the active environment or EIM metadata instead of fixed paths.
+
 This note records the working ESP-IDF setup for the Tab5 development machine.
 It applies to this clean native HMI project only.
 

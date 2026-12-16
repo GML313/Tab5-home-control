@@ -22,6 +22,10 @@ CONFIG_LV_USE_FS_STDIO=y
 CONFIG_LV_FS_STDIO_LETTER=83
 CONFIG_LV_USE_TJPGD=y
 CONFIG_LV_USE_LOG=y
+# Larger Montserrat face for the battery and Wi-Fi status icons.
+CONFIG_LV_FONT_MONTSERRAT_28=y
+# The 28 px GB2312 music-name subset has more than 1 MiB of glyph bitmaps.
+CONFIG_LV_FONT_FMT_TXT_LARGE=y
 CONFIG_LV_LOG_LEVEL_WARN=y
 
 # This HMI does not use LVGL's sample applications; keep fresh builds lean.

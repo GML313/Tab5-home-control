@@ -9,6 +9,8 @@
 #include <stddef.h>
 
 #include "esp_err.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,19 +36,23 @@ typedef struct {
 
 typedef struct {
     size_t count;
-    /* True when more supported regular files existed than fit in entries. */
+    /* True when the scan could not include every media file (32-entry
+     * result limit, path-length limit, or directory-queue limit). */
     bool truncated;
     media_file_entry_t entries[MEDIA_BROWSER_MAX_ENTRIES];
 } media_file_list_t;
 
 /**
- * Scan direct regular-file children of directory for .wav, .ogg, .opus, .jpg,
- * and .jpeg.
+ * Recursively scan directory and all descendant directories for .wav, .ogg,
+ * .opus, .jpg, and .jpeg. Traversal is breadth-first; hidden files/directories
+ * and Windows metadata directories are skipped.
  *
  * directory must be an absolute path equal to BSP_SD_MOUNT_POINT or
  * STORAGE_USB_MOUNT_POINT, or a child directory of either mount. This function
- * does not recurse, mount, unmount, or modify a volume. The selected FAT volume
- * must already be mounted.
+ * does not mount, unmount, or modify a volume. The selected FAT volume must
+ * already be mounted. A small directory queue is allocated from PSRAM and is
+ * bounded; paths and the result list are bounded by MEDIA_PATH_MAX_LEN and
+ * MEDIA_BROWSER_MAX_ENTRIES.
  *
  * Caller context/locking: call from a non-LVGL task. The caller must serialize
  * this call with media_wav_player_play() and SD/USB mount/unmount operations
@@ -73,23 +79,30 @@ const char *media_file_basename(const media_file_entry_t *entry);
  *
  * Caller context/locking: call from a dedicated non-LVGL FreeRTOS task; this
  * call blocks until end-of-file, an error, or a stop request. The source FAT
- * volume must already be mounted. The caller must hold the same application-owned
- * filesystem mutex used for media_browser_scan_directory() and SD/USB mount /
- * unmount operations for this call's full duration. Do not hold the LVGL
- * display lock. This routine owns the BSP speaker codec for the duration.
+ * volume must already be mounted. filesystem_mutex is the application-owned
+ * mutex also used by media_browser_scan_directory() and SD/USB mount/unmount
+ * operations; the player acquires it itself and releases it while paused. Do
+ * not hold the LVGL display lock. This routine owns the BSP speaker codec while
+ * playing.
  *
  * File and codec cleanup occurs before this function returns, including after
- * a stop request. A user stop is reported as ESP_OK.
+ * a stop request. A user stop is reported as ESP_OK. Pause/resume is controlled
+ * by media_player_request_pause() and media_player_request_resume(); while
+ * paused the player keeps the source file and decoder state open but releases
+ * the audio codec and filesystem mutex so another audio path can use them.
  */
-esp_err_t media_wav_player_play(const char *path, int volume);
+esp_err_t media_wav_player_play(const char *path, int volume,
+                                SemaphoreHandle_t filesystem_mutex);
 
 /**
  * Decode and play an OGG or Ogg Opus file through the Tab5 speaker.
  * The selected Espressif decoder must support the stream's contained codec.
- * The source volume must already be mounted and the caller must hold the
- * application's shared filesystem mutex for the duration.
+ * The source volume must already be mounted. filesystem_mutex is acquired and
+ * released by the player (and released while paused), with the same rules as
+ * media_wav_player_play().
  */
-esp_err_t media_ogg_player_play(const char *path, int volume);
+esp_err_t media_ogg_player_play(const char *path, int volume,
+                                SemaphoreHandle_t filesystem_mutex);
 
 /**
  * Request playback to stop after the current bounded audio block.
@@ -99,6 +112,31 @@ esp_err_t media_ogg_player_play(const char *path, int volume);
  * not an ISR-safe API; cleanup is performed by the playback task.
  */
 esp_err_t media_wav_player_request_stop(void);
+
+/**
+ * Request a running player (WAV or OGG) to pause at the next bounded block.
+ * The player closes the speaker codec and releases the filesystem mutex before
+ * reporting the paused state. The source file and decoder state are retained.
+ *
+ * May be called from another FreeRTOS task. Returns ESP_ERR_INVALID_STATE when
+ * no player is active. Calling it while already paused is harmless.
+ */
+esp_err_t media_player_request_pause(void);
+
+/**
+ * Resume a paused player. The player reacquires the filesystem mutex and reopens
+ * the speaker codec before continuing from the same position.
+ */
+esp_err_t media_player_request_resume(void);
+
+/**
+ * Wait until a running player has released the audio path for pause, or until
+ * no player remains active. timeout_ms bounds the wait.
+ */
+esp_err_t media_player_wait_paused(uint32_t timeout_ms);
+
+bool media_player_is_active(void);
+bool media_player_is_paused(void);
 
 #ifdef __cplusplus
 }
