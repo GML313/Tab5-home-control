@@ -34,6 +34,15 @@ esp_err_t tab5_xiaozhi_audio_abort_session(void);
 /** Release prepared codecs and packet queue after the chat channel closes. */
 esp_err_t tab5_xiaozhi_audio_release(void);
 
+/**
+ * Set the assistant speaker volume percentage in [0, 100]. The playback task
+ * applies a new level at the next queued packet and new sessions start at it.
+ */
+esp_err_t tab5_xiaozhi_audio_set_volume(int percent);
+
+/** Return the assistant speaker volume percentage currently requested. */
+int tab5_xiaozhi_audio_get_volume(void);
+
 bool tab5_xiaozhi_audio_is_active(void);
 bool tab5_xiaozhi_audio_is_listening(void);
 

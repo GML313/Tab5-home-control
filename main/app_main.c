@@ -1,4 +1,5 @@
 #include "audio/tab5_audio_probe.h"
+#include "audio/tab5_xiaozhi_audio.h"
 #include "bsp/esp-bsp.h"
 #include "bsp/m5stack_tab5.h"
 #include "device_control/tab5_device_control.h"
@@ -36,6 +37,15 @@ static const char *TAG = "TAB5_NATIVE";
 #define PICTURE_DECODE_MAX_WIDTH 1280
 #define PICTURE_DECODE_MAX_HEIGHT 1280
 #define AUDIO_DMA_HEAP_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT)
+#define AUDIO_VOLUME_MIN 0
+#define AUDIO_VOLUME_MAX 100
+#define AUDIO_VOLUME_STEP 10
+
+typedef enum {
+    MEDIA_LOOP_OFF = 0,
+    MEDIA_LOOP_SINGLE,
+    MEDIA_LOOP_LIST,
+} media_loop_mode_t;
 
 static void log_audio_dma_heap(const char *stage)
 {
@@ -100,6 +110,8 @@ static portMUX_TYPE s_picture_decode_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t s_picture_decode_generation;
 static bool s_picture_decode_active;
 static bool s_media_stop_requested;
+static media_loop_mode_t s_media_loop_mode = MEDIA_LOOP_OFF;
+static portMUX_TYPE s_media_loop_mux = portMUX_INITIALIZER_UNLOCKED;
 static QueueHandle_t s_keyboard_input_queue;
 
 /* Local music controlled by the Xiaozhi page. The playback task itself owns the
@@ -435,6 +447,15 @@ static void on_xiaozhi_brightness_changed(int percent, void *user_data)
     (void)user_data;
     if (bsp_display_lock(portMAX_DELAY)) {
         tab5_ui_shell_set_display_brightness(percent);
+        bsp_display_unlock();
+    }
+}
+
+static void on_xiaozhi_volume_changed(int percent, void *user_data)
+{
+    (void)user_data;
+    if (bsp_display_lock(portMAX_DELAY)) {
+        tab5_ui_shell_set_audio_volume(percent);
         bsp_display_unlock();
     }
 }
@@ -867,8 +888,8 @@ static esp_err_t ensure_xiaozhi_service_started(void)
     }
 
     const esp_err_t err = tab5_xiaozhi_service_start(
-        on_xiaozhi_state_changed, on_xiaozhi_brightness_changed, NULL,
-        s_hardware_path_mutex);
+        on_xiaozhi_state_changed, on_xiaozhi_brightness_changed,
+        on_xiaozhi_volume_changed, NULL, s_hardware_path_mutex);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Could not start Xiaozhi service: %s",
                  esp_err_to_name(err));
@@ -1523,7 +1544,9 @@ static void queue_media_scan(tab5_ui_module_id_t module)
     }
 
     s_media_scan_started = true;
-    media_file_list_clear(&s_media_file_list);
+    /* The catalog is cleared by scan_media_sources() under the filesystem
+     * mutex. Keeping the old entries visible here until then lets a list-loop
+     * playback resolve its next track without racing a UI-side free. */
     s_media_page = 0;
     s_media_page_module = module;
     if (module == TAB5_UI_MODULE_PICTURES) {
@@ -1562,6 +1585,112 @@ static bool media_stop_requested(void)
     return stop_requested;
 }
 
+static media_loop_mode_t media_loop_mode_get(void)
+{
+    media_loop_mode_t mode;
+    portENTER_CRITICAL(&s_media_loop_mux);
+    mode = s_media_loop_mode;
+    portEXIT_CRITICAL(&s_media_loop_mux);
+    return mode;
+}
+
+static void media_loop_mode_set(media_loop_mode_t mode)
+{
+    portENTER_CRITICAL(&s_media_loop_mux);
+    s_media_loop_mode = mode;
+    portEXIT_CRITICAL(&s_media_loop_mux);
+}
+
+static const char *media_loop_mode_name(media_loop_mode_t mode)
+{
+    switch (mode) {
+    case MEDIA_LOOP_SINGLE:
+        return "single";
+    case MEDIA_LOOP_LIST:
+        return "list";
+    case MEDIA_LOOP_OFF:
+    default:
+        return "off";
+    }
+}
+
+/* Must be called while holding the BSP display lock. */
+static void apply_audio_volume_locked(int volume)
+{
+    if (volume < AUDIO_VOLUME_MIN) {
+        volume = AUDIO_VOLUME_MIN;
+    } else if (volume > AUDIO_VOLUME_MAX) {
+        volume = AUDIO_VOLUME_MAX;
+    }
+
+    const esp_err_t media_result = media_player_set_volume(volume);
+    const esp_err_t xiaozhi_result = tab5_xiaozhi_audio_set_volume(volume);
+    tab5_ui_shell_set_audio_volume(volume);
+    ESP_LOGI(TAG, "AUDIO_VOLUME percent=%d media=%s xiaozhi=%s", volume,
+             esp_err_to_name(media_result),
+             esp_err_to_name(xiaozhi_result));
+}
+
+/* Pick the next audio entry after current_path, wrapping at the end. The
+ * catalog is PSRAM-backed and owned by the shared filesystem mutex. */
+static bool media_find_next_audio(const char *current_path, char *next_path,
+                                  size_t next_path_size,
+                                  media_file_type_t *next_type)
+{
+    if (current_path == NULL || next_path == NULL || next_path_size == 0 ||
+        next_type == NULL || s_hardware_path_mutex == NULL) {
+        return false;
+    }
+
+    while (xSemaphoreTake(s_hardware_path_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+        if (media_stop_requested() || media_player_is_stop_requested()) {
+            return false;
+        }
+    }
+
+    const media_file_entry_t *next = NULL;
+    size_t current_index = 0;
+    bool have_current = false;
+    for (size_t i = 0; i < s_media_file_list.count; ++i) {
+        const media_file_entry_t *entry = &s_media_file_list.entries[i];
+        if (media_file_type_is_audio(entry->type) &&
+            strcmp(entry->path, current_path) == 0) {
+            have_current = true;
+            current_index = i;
+            break;
+        }
+    }
+
+    if (have_current) {
+        for (size_t i = current_index + 1;
+             i < s_media_file_list.count && next == NULL; ++i) {
+            if (media_file_type_is_audio(s_media_file_list.entries[i].type)) {
+                next = &s_media_file_list.entries[i];
+            }
+        }
+        for (size_t i = 0; i <= current_index && next == NULL; ++i) {
+            if (media_file_type_is_audio(s_media_file_list.entries[i].type)) {
+                next = &s_media_file_list.entries[i];
+            }
+        }
+    } else {
+        for (size_t i = 0; i < s_media_file_list.count && next == NULL; ++i) {
+            if (media_file_type_is_audio(s_media_file_list.entries[i].type)) {
+                next = &s_media_file_list.entries[i];
+            }
+        }
+    }
+
+    bool found = false;
+    if (next != NULL && strlen(next->path) < next_path_size) {
+        memcpy(next_path, next->path, strlen(next->path) + 1U);
+        *next_type = next->type;
+        found = true;
+    }
+    xSemaphoreGive(s_hardware_path_mutex);
+    return found;
+}
+
 static void media_playback_task(void *arg);
 
 static esp_err_t start_media_playback(const char *path,
@@ -1579,6 +1708,7 @@ static esp_err_t start_media_playback(const char *path,
 
     memcpy(s_media_play_path, path, strlen(path) + 1U);
     s_media_play_type = type;
+    media_player_clear_stop_request();
     set_media_stop_requested(false);
     s_media_playback_started = true;
     portENTER_CRITICAL(&s_voice_music_mux);
@@ -1612,25 +1742,57 @@ static void media_playback_task(void *arg)
     esp_err_t result = ESP_ERR_INVALID_STATE;
     char play_path[MEDIA_PATH_MAX_LEN];
     memcpy(play_path, s_media_play_path, sizeof(play_path));
-    const media_file_type_t play_type = s_media_play_type;
-
-    if (!media_stop_requested() && s_hardware_path_mutex != NULL) {
-        if (play_type == MEDIA_FILE_TYPE_WAV) {
-            result = media_wav_player_play(play_path,
-                                           MEDIA_WAV_DEFAULT_VOLUME,
-                                           s_hardware_path_mutex);
-        } else {
-            result = media_audio_player_play(play_path, play_type,
-                                             MEDIA_WAV_DEFAULT_VOLUME,
-                                             s_hardware_path_mutex);
-        }
-    } else if (media_stop_requested()) {
-        result = ESP_OK;
-    }
+    media_file_type_t play_type = s_media_play_type;
 
     bool voice_playback = false;
     portENTER_CRITICAL(&s_voice_music_mux);
     voice_playback = s_media_playback_voice;
+    portEXIT_CRITICAL(&s_voice_music_mux);
+
+    for (;;) {
+        result = ESP_ERR_INVALID_STATE;
+        if (!media_stop_requested() && !media_player_is_stop_requested() &&
+            s_hardware_path_mutex != NULL) {
+            if (play_type == MEDIA_FILE_TYPE_WAV) {
+                result = media_wav_player_play(play_path,
+                                               s_hardware_path_mutex);
+            } else {
+                result = media_audio_player_play(play_path, play_type,
+                                                 s_hardware_path_mutex);
+            }
+        } else if (media_stop_requested() ||
+                   media_player_is_stop_requested()) {
+            result = ESP_OK;
+        }
+
+        if (result != ESP_OK || voice_playback ||
+            media_stop_requested() || media_player_is_stop_requested()) {
+            break;
+        }
+
+        const media_loop_mode_t loop_mode = media_loop_mode_get();
+        if (loop_mode == MEDIA_LOOP_OFF) {
+            break;
+        }
+        if (loop_mode == MEDIA_LOOP_SINGLE) {
+            ESP_LOGI(TAG, "MEDIA_LOOP_NEXT mode=single path=%s", play_path);
+            continue;
+        }
+
+        char next_path[MEDIA_PATH_MAX_LEN];
+        media_file_type_t next_type = play_type;
+        if (!media_find_next_audio(play_path, next_path, sizeof(next_path),
+                                   &next_type)) {
+            ESP_LOGI(TAG, "MEDIA_LOOP_NEXT mode=list result=none path=%s",
+                     play_path);
+            break;
+        }
+        memcpy(play_path, next_path, strlen(next_path) + 1U);
+        play_type = next_type;
+        ESP_LOGI(TAG, "MEDIA_LOOP_NEXT mode=list path=%s", play_path);
+    }
+
+    portENTER_CRITICAL(&s_voice_music_mux);
     if (voice_playback) {
         s_media_playback_voice = false;
         s_voice_music_playing = false;
@@ -1638,14 +1800,16 @@ static void media_playback_task(void *arg)
     }
     portEXIT_CRITICAL(&s_voice_music_mux);
 
+    const bool stop_requested =
+        media_stop_requested() || media_player_is_stop_requested();
     if (bsp_display_lock(portMAX_DELAY)) {
         s_media_playback_started = false;
         tab5_ui_shell_set_module_status(
             TAB5_UI_MODULE_MUSIC,
-            result == ESP_OK ? (media_stop_requested()
-                                    ? STATUS_MEDIA_PLAY_STOPPED
-                                    : STATUS_MEDIA_PLAY_DONE)
-                             : STATUS_MEDIA_PLAY_FAILED);
+            result == ESP_OK
+                ? (stop_requested ? STATUS_MEDIA_PLAY_STOPPED
+                                  : STATUS_MEDIA_PLAY_DONE)
+                : STATUS_MEDIA_PLAY_FAILED);
         if (voice_playback && voice_page_is_active() &&
             tab5_xiaozhi_service_get_state() ==
                 TAB5_XIAOZHI_STATE_AUDIO_READY) {
@@ -1669,6 +1833,34 @@ static void on_media_event(tab5_ui_module_id_t module,
 {
     (void)user_data;
 
+    if (action == TAB5_UI_MEDIA_ACTION_VOLUME_DOWN ||
+        action == TAB5_UI_MEDIA_ACTION_VOLUME_UP) {
+        const int delta = action == TAB5_UI_MEDIA_ACTION_VOLUME_UP
+                              ? AUDIO_VOLUME_STEP
+                              : -AUDIO_VOLUME_STEP;
+        apply_audio_volume_locked(media_player_get_volume() + delta);
+        return;
+    }
+
+    if (action == TAB5_UI_MEDIA_ACTION_LOOP_SINGLE ||
+        action == TAB5_UI_MEDIA_ACTION_LOOP_LIST) {
+        if (module != TAB5_UI_MODULE_MUSIC) {
+            return;
+        }
+        const media_loop_mode_t target =
+            action == TAB5_UI_MEDIA_ACTION_LOOP_SINGLE ? MEDIA_LOOP_SINGLE
+                                                       : MEDIA_LOOP_LIST;
+        const media_loop_mode_t current = media_loop_mode_get();
+        const media_loop_mode_t next =
+            current == target ? MEDIA_LOOP_OFF : target;
+        media_loop_mode_set(next);
+        tab5_ui_shell_set_media_loop_modes(next == MEDIA_LOOP_SINGLE,
+                                           next == MEDIA_LOOP_LIST);
+        ESP_LOGI(TAG, "MEDIA_LOOP_MODE mode=%s",
+                 media_loop_mode_name(next));
+        return;
+    }
+
     if (action == TAB5_UI_MEDIA_ACTION_REFRESH) {
         queue_media_scan(module);
         return;
@@ -1678,8 +1870,9 @@ static void on_media_event(tab5_ui_module_id_t module,
         set_media_stop_requested(true);
         const esp_err_t result = media_wav_player_request_stop();
         tab5_ui_shell_set_module_status(
-            module, result == ESP_OK ? STATUS_MEDIA_PLAY_STOPPED
-                                     : STATUS_MEDIA_PLAY_FAILED);
+            module, (result == ESP_OK || result == ESP_ERR_INVALID_STATE)
+                        ? STATUS_MEDIA_PLAY_STOPPED
+                        : STATUS_MEDIA_PLAY_FAILED);
         return;
     }
 
@@ -2328,6 +2521,10 @@ void app_main(void)
         on_display_brightness_changed, NULL);
     tab5_ui_shell_set_media_event_callback(on_media_event, NULL);
     tab5_ui_shell_set_wifi_action_callback(on_wifi_action, NULL);
+    apply_audio_volume_locked(media_player_get_volume());
+    const media_loop_mode_t initial_loop = media_loop_mode_get();
+    tab5_ui_shell_set_media_loop_modes(initial_loop == MEDIA_LOOP_SINGLE,
+                                       initial_loop == MEDIA_LOOP_LIST);
     tab5_ui_shell_set_module_status(TAB5_UI_MODULE_VOICE_ASSISTANT,
                                     STATUS_XIAOZHI_READY);
     tab5_ui_shell_set_module_status(TAB5_UI_MODULE_MUSIC, STATUS_AUDIO_PENDING);

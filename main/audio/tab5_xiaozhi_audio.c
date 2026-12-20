@@ -30,7 +30,7 @@
 #define AUDIO_CAPTURE_TASK_STACK_CAPS (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 #define AUDIO_CAPTURE_TASK_PRIORITY 7U
 #define AUDIO_PLAY_TASK_PRIORITY    6U
-#define AUDIO_VOLUME_PERCENT        50
+#define AUDIO_VOLUME_DEFAULT_PERCENT 50
 #define AUDIO_MIC_GAIN_DB           12.0f
 #define AUDIO_BUFFER_MAX_DURATION_MS 120U
 #define AUDIO_TASK_STOP_TIMEOUT_MS  3000U
@@ -69,6 +69,7 @@ static TaskHandle_t s_playback_task;
 static bool s_prepared;
 static bool s_session_active;
 static bool s_listening;
+static int s_volume_percent = AUDIO_VOLUME_DEFAULT_PERCENT;
 static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static bool state_get(bool *value)
@@ -95,6 +96,26 @@ bool tab5_xiaozhi_audio_is_active(void)
 bool tab5_xiaozhi_audio_is_listening(void)
 {
     return state_get(&s_listening);
+}
+
+esp_err_t tab5_xiaozhi_audio_set_volume(int percent)
+{
+    if (percent < 0 || percent > 100) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    portENTER_CRITICAL(&s_state_mux);
+    s_volume_percent = percent;
+    portEXIT_CRITICAL(&s_state_mux);
+    return ESP_OK;
+}
+
+int tab5_xiaozhi_audio_get_volume(void)
+{
+    int percent;
+    portENTER_CRITICAL(&s_state_mux);
+    percent = s_volume_percent;
+    portEXIT_CRITICAL(&s_state_mux);
+    return percent;
 }
 
 static bool opus_encoder_duration(int duration_ms,
@@ -344,6 +365,7 @@ static void playback_task(void *arg)
     uint32_t write_errors = 0;
     uint32_t decoded_frames = 0;
     bool first_decode_logged = false;
+    int applied_volume = -1;
     ESP_LOGI(TAG, "PLAYBACK_TASK_STARTED core=%d stack_hwm=%u",
              xPortGetCoreID(),
              (unsigned)uxTaskGetStackHighWaterMark(NULL));
@@ -392,6 +414,19 @@ static void playback_task(void *arg)
                          (unsigned long)decode_errors);
             }
             continue;
+        }
+
+        const int requested_volume = tab5_xiaozhi_audio_get_volume();
+        if (requested_volume != applied_volume) {
+            const int volume_result = esp_codec_dev_set_out_vol(
+                s_speaker, requested_volume);
+            if (volume_result == ESP_CODEC_DEV_OK) {
+                applied_volume = requested_volume;
+                ESP_LOGI(TAG, "PLAYBACK_VOLUME percent=%d", requested_volume);
+            } else if (write_errors == 0) {
+                ESP_LOGW(TAG, "speaker volume update returned %d",
+                         volume_result);
+            }
         }
 
         ++decoded_frames;
@@ -697,7 +732,7 @@ esp_err_t tab5_xiaozhi_audio_start_listening(
         ESP_LOGW(TAG, "microphone gain setup returned %d", codec_result);
     }
     codec_result = esp_codec_dev_set_out_vol(s_speaker,
-                                             AUDIO_VOLUME_PERCENT);
+                                             tab5_xiaozhi_audio_get_volume());
     if (codec_result != ESP_CODEC_DEV_OK) {
         ESP_LOGW(TAG, "speaker volume setup returned %d", codec_result);
     }
@@ -760,7 +795,7 @@ esp_err_t tab5_xiaozhi_audio_start_listening(
 
     ESP_LOGI(TAG, "AUDIO_SESSION_STARTED rate=%lu duration_ms=%d volume=%d",
              (unsigned long)s_sample_rate, s_frame_duration_ms,
-             AUDIO_VOLUME_PERCENT);
+             tab5_xiaozhi_audio_get_volume());
     ESP_LOGI(TAG,
              "AUDIO_TASKS_CREATED capture_priority=%u capture_stack_bytes=%u playback_priority=%u playback_stack_bytes=%u",
              AUDIO_CAPTURE_TASK_PRIORITY, AUDIO_CAPTURE_TASK_STACK_SIZE,

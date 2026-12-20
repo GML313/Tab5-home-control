@@ -31,11 +31,13 @@ typedef void (*tab5_xiaozhi_state_callback_t)(tab5_xiaozhi_state_t state,
                                                void *user_data);
 typedef void (*tab5_xiaozhi_brightness_callback_t)(int percent,
                                                     void *user_data);
+typedef void (*tab5_xiaozhi_volume_callback_t)(int percent, void *user_data);
 
 /** Start the asynchronous Xiaozhi/MCP worker. Repeated calls are idempotent. */
 esp_err_t tab5_xiaozhi_service_start(
     tab5_xiaozhi_state_callback_t state_callback,
     tab5_xiaozhi_brightness_callback_t brightness_callback,
+    tab5_xiaozhi_volume_callback_t volume_callback,
     void *user_data,
     SemaphoreHandle_t hardware_path_mutex);
 

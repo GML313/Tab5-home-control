@@ -70,6 +70,7 @@ static SemaphoreHandle_t s_hardware_path_mutex;
 static esp_mcp_t *s_mcp_engine;
 static tab5_xiaozhi_state_callback_t s_state_callback;
 static tab5_xiaozhi_brightness_callback_t s_brightness_callback;
+static tab5_xiaozhi_volume_callback_t s_volume_callback;
 static void *s_callback_user_data;
 static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_auto_conversation_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -250,16 +251,18 @@ static esp_err_t status_tool_callback(const esp_mcp_property_list_t *properties,
 
     const tab5_network_state_t network = tab5_network_service_get_state();
     const int brightness = tab5_device_control_get_brightness();
+    const int volume = media_player_get_volume();
     ESP_LOGI(TAG,
-             "MCP_TOOL_INVOKED name=tab5_get_device_status wifi_state=%s brightness_percent=%d",
-             network_state_name(network), brightness);
-    char structured[128];
-    char text[128];
+             "MCP_TOOL_INVOKED name=tab5_get_device_status wifi_state=%s brightness_percent=%d volume_percent=%d",
+             network_state_name(network), brightness, volume);
+    char structured[160];
+    char text[160];
     (void)snprintf(structured, sizeof(structured),
-                   "{\"wifi_state\":\"%s\",\"display_brightness_percent\":%d}",
-                   network_state_name(network), brightness);
-    (void)snprintf(text, sizeof(text), "Wi-Fi state: %s; display brightness: %d%%",
-                   network_state_name(network), brightness);
+                   "{\"wifi_state\":\"%s\",\"display_brightness_percent\":%d,\"audio_volume_percent\":%d}",
+                   network_state_name(network), brightness, volume);
+    (void)snprintf(text, sizeof(text),
+                   "Wi-Fi state: %s; display brightness: %d%%; speaker volume: %d%%",
+                   network_state_name(network), brightness, volume);
 
     esp_err_t err = esp_mcp_tool_result_set_structured_json(result, structured);
     if (err != ESP_OK) {
@@ -324,6 +327,61 @@ static esp_err_t brightness_tool_callback(
     ESP_LOGI(TAG,
              "MCP_TOOL_RESULT name=tab5_set_display_brightness percent=%d result=%s",
              percent, esp_err_to_name(result_err));
+    return result_err;
+}
+
+static esp_err_t volume_tool_callback(
+    const esp_mcp_property_list_t *properties, esp_mcp_tool_result_t *result)
+{
+    if (properties == NULL || result == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const int volume =
+        esp_mcp_property_list_get_property_int(properties, "volume");
+    if (volume < 0 || volume > 100) {
+        ESP_LOGW(TAG,
+                 "MCP_TOOL_INVOKED name=self.audio_speaker.set_volume result=invalid_argument volume=%d",
+                 volume);
+        (void)esp_mcp_tool_result_set_is_error(result, true);
+        return esp_mcp_tool_result_add_text(
+            result, "Volume must be between 0 and 100.");
+    }
+
+    esp_err_t err = media_player_set_volume(volume);
+    if (err == ESP_OK) {
+        err = tab5_xiaozhi_audio_set_volume(volume);
+    }
+    ESP_LOGI(TAG,
+             "MCP_TOOL_INVOKED name=self.audio_speaker.set_volume volume=%d result=%s",
+             volume, esp_err_to_name(err));
+    if (err != ESP_OK) {
+        (void)esp_mcp_tool_result_set_is_error(result, true);
+        return esp_mcp_tool_result_add_text(
+            result, "Tab5 speaker volume could not be changed.");
+    }
+
+    if (s_volume_callback != NULL) {
+        s_volume_callback(volume, s_callback_user_data);
+    }
+
+    char structured[64];
+    char text[64];
+    (void)snprintf(structured, sizeof(structured),
+                   "{\"audio_volume_percent\":%d}", volume);
+    (void)snprintf(text, sizeof(text), "Speaker volume set to %d%%.", volume);
+    esp_err_t result_err =
+        esp_mcp_tool_result_set_structured_json(result, structured);
+    if (result_err != ESP_OK) {
+        ESP_LOGW(TAG,
+                 "MCP_TOOL_RESULT name=self.audio_speaker.set_volume volume=%d result=%s",
+                 volume, esp_err_to_name(result_err));
+        return result_err;
+    }
+    result_err = esp_mcp_tool_result_add_text(result, text);
+    ESP_LOGI(TAG,
+             "MCP_TOOL_RESULT name=self.audio_speaker.set_volume volume=%d result=%s",
+             volume, esp_err_to_name(result_err));
     return result_err;
 }
 
@@ -763,6 +821,37 @@ static esp_err_t add_status_tool(esp_mcp_t *engine)
     return err;
 }
 
+static esp_err_t add_volume_tool(esp_mcp_t *engine)
+{
+    esp_mcp_tool_t *tool = esp_mcp_tool_create_ex(
+        "self.audio_speaker.set_volume", "Set Tab5 speaker volume",
+        "设置 Tab5 扬声器音量，参数 volume 为 0 到 100 的百分比。"
+        "该音量同时作用于小智语音回复和本地音乐；用户要求调高、调低或指定音量时调用。",
+        volume_tool_callback);
+    if (tool == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_mcp_property_t *volume = esp_mcp_property_create_with_int_and_range(
+        "volume", media_player_get_volume(), 0, 100);
+    if (volume == NULL) {
+        (void)esp_mcp_tool_destroy(tool);
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t err = esp_mcp_tool_add_property(tool, volume);
+    if (err != ESP_OK) {
+        (void)esp_mcp_property_destroy(volume);
+        (void)esp_mcp_tool_destroy(tool);
+        return err;
+    }
+    err = esp_mcp_add_tool(engine, tool);
+    if (err != ESP_OK) {
+        (void)esp_mcp_tool_destroy(tool);
+    }
+    return err;
+}
+
 static esp_err_t add_brightness_tool(esp_mcp_t *engine)
 {
     esp_mcp_tool_t *tool = esp_mcp_tool_create_ex(
@@ -877,6 +966,9 @@ static esp_err_t create_mcp_engine(esp_mcp_t **engine_out)
     }
     if (err == ESP_OK) {
         err = add_brightness_tool(engine);
+    }
+    if (err == ESP_OK) {
+        err = add_volume_tool(engine);
     }
     if (err == ESP_OK) {
         err = add_robot_action_tool(engine);
@@ -1459,7 +1551,7 @@ static void process_connect(void)
         return;
     }
     s_chat_started = true;
-    ESP_LOGI(TAG, "MCP_ENGINE_READY tools=7 transport=%s",
+    ESP_LOGI(TAG, "MCP_ENGINE_READY tools=8 transport=%s",
              has_mqtt ? "mqtt" : has_websocket ? "websocket" : "unconfigured");
 }
 
@@ -1686,12 +1778,14 @@ static void xiaozhi_worker_task(void *arg)
 esp_err_t tab5_xiaozhi_service_start(
     tab5_xiaozhi_state_callback_t state_callback,
     tab5_xiaozhi_brightness_callback_t brightness_callback,
+    tab5_xiaozhi_volume_callback_t volume_callback,
     void *user_data,
     SemaphoreHandle_t hardware_path_mutex)
 {
     if (s_service_started) {
         s_state_callback = state_callback;
         s_brightness_callback = brightness_callback;
+        s_volume_callback = volume_callback;
         s_callback_user_data = user_data;
         s_hardware_path_mutex = hardware_path_mutex;
         return ESP_OK;
@@ -1704,6 +1798,7 @@ esp_err_t tab5_xiaozhi_service_start(
     }
     s_state_callback = state_callback;
     s_brightness_callback = brightness_callback;
+    s_volume_callback = volume_callback;
     s_callback_user_data = user_data;
     s_hardware_path_mutex = hardware_path_mutex;
     if (xTaskCreate(xiaozhi_worker_task, "tab5_xiaozhi",

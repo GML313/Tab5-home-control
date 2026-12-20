@@ -95,9 +95,10 @@ const char *media_file_basename(const media_file_entry_t *entry);
  * Play one PCM WAV file synchronously through the Tab5 speaker.
  *
  * Accepted WAV format is RIFF/WAVE PCM format tag 1, 48 kHz, mono, signed
- * 16-bit samples. Other WAV variants return ESP_ERR_NOT_SUPPORTED. volume is
- * the codec output-volume percentage in [0, 100]. Playback streams bounded
- * blocks from SD or USB storage and never loads a whole track into RAM.
+ * 16-bit samples. Other WAV variants return ESP_ERR_NOT_SUPPORTED. Output
+ * volume is the percentage last set with media_player_set_volume(); it defaults
+ * to MEDIA_WAV_DEFAULT_VOLUME. Playback streams bounded blocks from SD or USB
+ * storage and never loads a whole track into RAM.
  *
  * Caller context/locking: call from a dedicated non-LVGL FreeRTOS task; this
  * call blocks until end-of-file, an error, or a stop request. The source FAT
@@ -113,7 +114,7 @@ const char *media_file_basename(const media_file_entry_t *entry);
  * paused the player keeps the source file and decoder state open but releases
  * the audio codec and filesystem mutex so another audio path can use them.
  */
-esp_err_t media_wav_player_play(const char *path, int volume,
+esp_err_t media_wav_player_play(const char *path,
                                 SemaphoreHandle_t filesystem_mutex);
 
 /**
@@ -126,18 +127,47 @@ esp_err_t media_wav_player_play(const char *path, int volume,
  * Other input formats must use media_wav_player_play(). The source volume must
  * already be mounted.
  * filesystem_mutex is acquired and released by the player (and released
- * while paused), with the same rules as media_wav_player_play().
+ * while paused), with the same rules as media_wav_player_play(). Output
+ * volume follows media_player_set_volume().
  */
 esp_err_t media_audio_player_play(const char *path, media_file_type_t type,
-                                  int volume,
                                   SemaphoreHandle_t filesystem_mutex);
+
+/**
+ * Set the output volume for local audio players as a percentage in [0, 100].
+ *
+ * May be called from another FreeRTOS task before or during playback. A
+ * running player applies the new level at its next audio block. The level is
+ * retained across pause/resume and becomes the starting level for the next
+ * local playback. It does not affect the Xiaozhi assistant volume.
+ */
+esp_err_t media_player_set_volume(int volume);
+
+/** Return the local-player output volume currently requested, in [0, 100]. */
+int media_player_get_volume(void);
+
+/**
+ * Clear a latched stop request before starting a new playback.
+ *
+ * Stop requests remain latched through player teardown so a stop issued
+ * between repeated tracks cannot be lost. A new user-initiated playback must
+ * call this once before invoking a player.
+ */
+void media_player_clear_stop_request(void);
+
+/** Return whether a stop request is currently latched. */
+bool media_player_is_stop_requested(void);
 
 /**
  * Request playback to stop after the current bounded audio block.
  *
  * May be called from another FreeRTOS task while a media player is running.
- * It does not take the application's SD/filesystem mutex. This is
- * not an ISR-safe API; cleanup is performed by the playback task.
+ * It does not take the application's SD/filesystem mutex. The request is
+ * latched even when no player is active, so a stop issued between repeated
+ * tracks is not lost; clear it with media_player_clear_stop_request() before
+ * a new playback. Returns ESP_ERR_INVALID_STATE when no player is active,
+ * while still latching the request. This is not an ISR-safe API; cleanup is
+ * performed by the playback task.
  */
 esp_err_t media_wav_player_request_stop(void);
 

@@ -20,7 +20,11 @@ LV_FONT_DECLARE(lv_font_montserrat_28);
 LV_FONT_DECLARE(lv_font_montserrat_14);
 
 #define TAB5_UI_MODULE_COUNT 5
-#define TAB5_UI_MEDIA_ACTION_CONTEXT_COUNT 4
+#define TAB5_UI_MEDIA_ACTION_CONTEXT_COUNT 8
+#define TAB5_UI_MEDIA_CONTEXT_VOLUME_DOWN 4U
+#define TAB5_UI_MEDIA_CONTEXT_VOLUME_UP 5U
+#define TAB5_UI_MEDIA_CONTEXT_LOOP_SINGLE 6U
+#define TAB5_UI_MEDIA_CONTEXT_LOOP_LIST 7U
 #define TAB5_UI_MEDIA_LABEL_MAX 256
 #define TAB5_UI_UPLOAD_LABEL_MAX 160
 #define TAB5_UI_PICTURE_PATH_MAX 512
@@ -68,11 +72,17 @@ LV_FONT_DECLARE(lv_font_montserrat_14);
 #define TAB5_UI_MEDIA_SCAN "扫描"
 #define TAB5_UI_MEDIA_STOP "停止"
 #define TAB5_UI_MEDIA_NOT_READY "SD卡未就绪"
+#define TAB5_UI_VOLUME_LABEL "音量"
+#define TAB5_UI_LOOP_SINGLE_LABEL "单曲循环"
+#define TAB5_UI_LOOP_LIST_LABEL "列表循环"
 #else
 #define TAB5_UI_HOME_VOICE_BRAND "Xiaozhi"
 #define TAB5_UI_MEDIA_SCAN "SCAN"
 #define TAB5_UI_MEDIA_STOP "STOP"
 #define TAB5_UI_MEDIA_NOT_READY "SD CARD NOT READY"
+#define TAB5_UI_VOLUME_LABEL "VOLUME"
+#define TAB5_UI_LOOP_SINGLE_LABEL "LOOP 1"
+#define TAB5_UI_LOOP_LIST_LABEL "LOOP ALL"
 #endif
 
 typedef struct tab5_ui_shell_state tab5_ui_shell_state_t;
@@ -144,6 +154,10 @@ struct tab5_ui_page {
     tab5_ui_media_item_context_t item_contexts[TAB5_UI_MEDIA_PAGE_SIZE];
     lv_obj_t *media_prev_button;
     lv_obj_t *media_next_button;
+    lv_obj_t *media_volume_label;
+    lv_obj_t *media_loop_single_button;
+    lv_obj_t *media_loop_list_button;
+    lv_obj_t *settings_volume_label;
     lv_obj_t *upload_label;
     tab5_ui_wifi_action_context_t wifi_action_contexts[TAB5_UI_WIFI_BUTTON_COUNT];
     tab5_ui_wifi_ap_context_t wifi_ap_contexts[TAB5_UI_WIFI_MAX_ACCESS_POINTS];
@@ -1120,13 +1134,40 @@ static void create_device_control_content(tab5_ui_page_t *page,
              (int)(probe_x - 24 - 16));
 }
 
+static void style_media_toggle_button(lv_obj_t *button, bool active)
+{
+    if (button == NULL) {
+        return;
+    }
+    lv_obj_set_style_bg_color(button,
+                              lv_color_hex(active ? TAB5_UI_COLOR_ACCENT
+                                                  : TAB5_UI_COLOR_SURFACE_ALT),
+                              LV_PART_MAIN);
+    lv_obj_set_style_border_color(button,
+                                  lv_color_hex(active ? TAB5_UI_COLOR_ACCENT
+                                                      : TAB5_UI_COLOR_BORDER),
+                                  LV_PART_MAIN);
+    lv_obj_set_style_bg_color(
+        button,
+        lv_color_hex(active ? TAB5_UI_COLOR_ACCENT_PRESSED
+                            : TAB5_UI_COLOR_PRESSED),
+        LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_t *label = lv_obj_get_child(button, 0);
+    if (label != NULL) {
+        lv_obj_set_style_text_color(
+            label,
+            lv_color_hex(active ? TAB5_UI_COLOR_SURFACE : TAB5_UI_COLOR_TEXT),
+            LV_PART_MAIN);
+    }
+}
+
 static lv_obj_t *create_media_button(lv_obj_t *parent, lv_coord_t x,
                                      lv_coord_t y, lv_coord_t width,
                                      const char *text,
                                      tab5_ui_page_t *page,
                                      size_t context_index,
                                      tab5_ui_media_action_t action,
-                                     const lv_font_t *font)
+                                     const lv_font_t *font, bool active)
 {
     const bool primary = action == TAB5_UI_MEDIA_ACTION_REFRESH;
     lv_obj_t *button = create_panel(parent, x, y, width, 48,
@@ -1157,6 +1198,9 @@ static lv_obj_t *create_media_button(lv_obj_t *parent, lv_coord_t x,
                                                     ? TAB5_UI_COLOR_SURFACE
                                                     : TAB5_UI_COLOR_TEXT));
     lv_obj_center(label);
+    if (active) {
+        style_media_toggle_button(button, true);
+    }
     return button;
 }
 
@@ -1596,6 +1640,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     const char *clear_text = "清除已保存";
     const char *diagnostics_text = "音频 / SD 诊断";
     const char *brightness_text = "亮度";
+    const char *volume_text = TAB5_UI_VOLUME_LABEL;
     const char *initial_upload_text = "上传: 连接 Wi-Fi 后可用";
 #else
     const char *initial_status = "WI-FI NOT STARTED";
@@ -1610,6 +1655,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     const char *clear_text = "CLEAR SAVED";
     const char *diagnostics_text = "AUDIO / SD TEST";
     const char *brightness_text = "BRIGHTNESS";
+    const char *volume_text = TAB5_UI_VOLUME_LABEL;
     const char *initial_upload_text = "UPLOAD: CONNECT WI-FI";
 #endif
 
@@ -1727,10 +1773,39 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
                         dispatch_brightness_changed,
                         LV_EVENT_VALUE_CHANGED, page);
 
+    const lv_coord_t volume_y = 392;
+    lv_obj_t *volume_title = create_label(body, volume_text,
+                                           &tab5_ui_zh_28,
+                                           lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
+    lv_obj_set_pos(volume_title, 24, volume_y);
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+    const lv_coord_t settings_volume_minus_x = 92;
+#else
+    const lv_coord_t settings_volume_minus_x = 176;
+#endif
+    const lv_coord_t settings_volume_label_x = settings_volume_minus_x + 64;
+    const lv_coord_t settings_volume_plus_x = settings_volume_label_x + 84;
+    (void)create_media_button(
+        body, settings_volume_minus_x, volume_y - 8, 56, LV_SYMBOL_MINUS, page,
+        TAB5_UI_MEDIA_CONTEXT_VOLUME_DOWN, TAB5_UI_MEDIA_ACTION_VOLUME_DOWN,
+        &lv_font_montserrat_28, false);
+    page->settings_volume_label = create_label(
+        body, "50%", &tab5_ui_zh_28,
+        lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
+    lv_obj_set_pos(page->settings_volume_label, settings_volume_label_x,
+                   volume_y);
+    lv_obj_set_width(page->settings_volume_label, 76);
+    lv_obj_set_style_text_align(page->settings_volume_label,
+                                LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    (void)create_media_button(
+        body, settings_volume_plus_x, volume_y - 8, 56, LV_SYMBOL_PLUS, page,
+        TAB5_UI_MEDIA_CONTEXT_VOLUME_UP, TAB5_UI_MEDIA_ACTION_VOLUME_UP,
+        &lv_font_montserrat_28, false);
+
     page->upload_label = create_label(body, initial_upload_text,
                                       &tab5_ui_zh_28,
                                       lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
-    lv_obj_set_pos(page->upload_label, 24, 392);
+    lv_obj_set_pos(page->upload_label, 24, 456);
     lv_obj_set_width(page->upload_label, body_width - 48);
     lv_label_set_long_mode(page->upload_label, LV_LABEL_LONG_MODE_DOTS);
 
@@ -1844,15 +1919,15 @@ static void create_media_page_content(tab5_ui_page_t *page, lv_obj_t *body,
     lv_label_set_long_mode(page->status_label, LV_LABEL_LONG_MODE_DOTS);
 
     create_media_button(body, 24, 78, 144, TAB5_UI_MEDIA_SCAN, page, 0,
-                        TAB5_UI_MEDIA_ACTION_REFRESH, &tab5_ui_zh_28);
+                        TAB5_UI_MEDIA_ACTION_REFRESH, &tab5_ui_zh_28, false);
 
     const lv_coord_t nav_x = pictures ? 184 : 344;
     page->media_prev_button = create_media_button(
         body, nav_x, 78, 64, LV_SYMBOL_LEFT, page, 2,
-        TAB5_UI_MEDIA_ACTION_PAGE_PREV, &lv_font_montserrat_28);
+        TAB5_UI_MEDIA_ACTION_PAGE_PREV, &lv_font_montserrat_28, false);
     page->media_next_button = create_media_button(
         body, nav_x + 72, 78, 64, LV_SYMBOL_RIGHT, page, 3,
-        TAB5_UI_MEDIA_ACTION_PAGE_NEXT, &lv_font_montserrat_28);
+        TAB5_UI_MEDIA_ACTION_PAGE_NEXT, &lv_font_montserrat_28, false);
     lv_obj_set_hidden(page->media_prev_button, true);
     lv_obj_set_hidden(page->media_next_button, true);
 
@@ -1881,7 +1956,33 @@ static void create_media_page_content(tab5_ui_page_t *page, lv_obj_t *body,
                  (int)(preview_width - 24), (int)(preview_height - 24));
     } else {
         create_media_button(body, 184, 78, 144, TAB5_UI_MEDIA_STOP, page, 1,
-                            TAB5_UI_MEDIA_ACTION_STOP, &tab5_ui_zh_28);
+                            TAB5_UI_MEDIA_ACTION_STOP, &tab5_ui_zh_28, false);
+
+        (void)create_media_button(
+            body, 496, 78, 64, LV_SYMBOL_MINUS, page,
+            TAB5_UI_MEDIA_CONTEXT_VOLUME_DOWN,
+            TAB5_UI_MEDIA_ACTION_VOLUME_DOWN, &lv_font_montserrat_28, false);
+        page->media_volume_label = create_label(
+            body, "50%", &tab5_ui_zh_28,
+            lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
+        lv_obj_set_pos(page->media_volume_label, 564, 86);
+        lv_obj_set_width(page->media_volume_label, 72);
+        lv_obj_set_style_text_align(page->media_volume_label,
+                                    LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+        (void)create_media_button(
+            body, 640, 78, 64, LV_SYMBOL_PLUS, page,
+            TAB5_UI_MEDIA_CONTEXT_VOLUME_UP,
+            TAB5_UI_MEDIA_ACTION_VOLUME_UP, &lv_font_montserrat_28, false);
+
+        page->media_loop_single_button = create_media_button(
+            body, 720, 78, 154, TAB5_UI_LOOP_SINGLE_LABEL, page,
+            TAB5_UI_MEDIA_CONTEXT_LOOP_SINGLE,
+            TAB5_UI_MEDIA_ACTION_LOOP_SINGLE, &tab5_ui_zh_28, false);
+        page->media_loop_list_button = create_media_button(
+            body, 882, 78, 154, TAB5_UI_LOOP_LIST_LABEL, page,
+            TAB5_UI_MEDIA_CONTEXT_LOOP_LIST,
+            TAB5_UI_MEDIA_ACTION_LOOP_LIST, &tab5_ui_zh_28, false);
+
         create_media_list(page, body, 24, 144,
                           body_width - 48, body_height - 168);
     }
@@ -2564,6 +2665,42 @@ void tab5_ui_shell_set_display_brightness(int percent)
             set_label_text_with_glyph_fallback(page->brightness_label, label);
         }
         page->brightness_programmatic_update = false;
+        return;
+    }
+}
+
+void tab5_ui_shell_set_audio_volume(int percent)
+{
+    if (percent < 0) {
+        percent = 0;
+    } else if (percent > 100) {
+        percent = 100;
+    }
+    char text[16];
+    (void)snprintf(text, sizeof(text), "%d%%", percent);
+    for (size_t i = 0; i < TAB5_UI_MODULE_COUNT; ++i) {
+        tab5_ui_page_t *page = &s_shell.pages[i];
+        if (page->settings_volume_label != NULL) {
+            set_label_text_with_glyph_fallback(page->settings_volume_label, text);
+        }
+        if (page->media_volume_label != NULL) {
+            set_label_text_with_glyph_fallback(page->media_volume_label, text);
+        }
+    }
+}
+
+void tab5_ui_shell_set_media_loop_modes(bool single_loop, bool list_loop)
+{
+    if (single_loop && list_loop) {
+        list_loop = false;
+    }
+    for (size_t i = 0; i < TAB5_UI_MODULE_COUNT; ++i) {
+        tab5_ui_page_t *page = &s_shell.pages[i];
+        if (page->module_id != TAB5_UI_MODULE_MUSIC) {
+            continue;
+        }
+        style_media_toggle_button(page->media_loop_single_button, single_loop);
+        style_media_toggle_button(page->media_loop_list_button, list_loop);
         return;
     }
 }

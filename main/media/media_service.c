@@ -48,6 +48,7 @@ static bool s_player_active;
 static bool s_player_stop_requested;
 static bool s_player_pause_requested;
 static bool s_player_paused;
+static int s_player_volume = MEDIA_WAV_DEFAULT_VOLUME;
 
 typedef struct {
     uint32_t data_size;
@@ -617,7 +618,6 @@ static bool claim_player(void)
     portENTER_CRITICAL(&s_player_state_mux);
     if (!s_player_active) {
         s_player_active = true;
-        s_player_stop_requested = false;
         s_player_pause_requested = false;
         s_player_paused = false;
         claimed = true;
@@ -630,7 +630,6 @@ static void release_player(void)
 {
     portENTER_CRITICAL(&s_player_state_mux);
     s_player_active = false;
-    s_player_stop_requested = false;
     s_player_pause_requested = false;
     s_player_paused = false;
     portEXIT_CRITICAL(&s_player_state_mux);
@@ -683,13 +682,49 @@ esp_err_t media_wav_player_request_stop(void)
 {
     esp_err_t result = ESP_OK;
     portENTER_CRITICAL(&s_player_state_mux);
-    if (s_player_active) {
-        s_player_stop_requested = true;
-    } else {
+    s_player_stop_requested = true;
+    if (!s_player_active) {
         result = ESP_ERR_INVALID_STATE;
     }
     portEXIT_CRITICAL(&s_player_state_mux);
     return result;
+}
+
+static int player_volume_requested(void)
+{
+    int volume;
+    portENTER_CRITICAL(&s_player_state_mux);
+    volume = s_player_volume;
+    portEXIT_CRITICAL(&s_player_state_mux);
+    return volume;
+}
+
+esp_err_t media_player_set_volume(int volume)
+{
+    if (volume < 0 || volume > 100) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    portENTER_CRITICAL(&s_player_state_mux);
+    s_player_volume = volume;
+    portEXIT_CRITICAL(&s_player_state_mux);
+    return ESP_OK;
+}
+
+int media_player_get_volume(void)
+{
+    return player_volume_requested();
+}
+
+void media_player_clear_stop_request(void)
+{
+    portENTER_CRITICAL(&s_player_state_mux);
+    s_player_stop_requested = false;
+    portEXIT_CRITICAL(&s_player_state_mux);
+}
+
+bool media_player_is_stop_requested(void)
+{
+    return player_stop_requested();
 }
 
 esp_err_t media_player_request_pause(void)
@@ -803,16 +838,15 @@ static esp_err_t player_speaker_close(media_output_t *out)
 }
 
 static esp_err_t player_speaker_open(
-    media_output_t *out, const esp_codec_dev_sample_info_t *sample_info,
-    int volume)
+    media_output_t *out, const esp_codec_dev_sample_info_t *sample_info)
 {
     if (out->speaker_open) {
         return ESP_OK;
     }
     if (sample_info != NULL) {
         out->sample_info = *sample_info;
-        out->volume = volume;
     }
+    out->volume = player_volume_requested();
     out->speaker_init_attempted = true;
     out->speaker = bsp_audio_codec_speaker_init();
     if (out->speaker == NULL) {
@@ -830,6 +864,24 @@ static esp_err_t player_speaker_open(
         return ESP_FAIL;
     }
     out->audio_ready = true;
+    return ESP_OK;
+}
+
+static esp_err_t player_apply_requested_volume(media_output_t *out)
+{
+    if (!out->speaker_open || out->speaker == NULL) {
+        return ESP_OK;
+    }
+    const int requested = player_volume_requested();
+    if (requested == out->volume) {
+        return ESP_OK;
+    }
+    if (esp_codec_dev_set_out_vol(out->speaker, requested) !=
+        ESP_CODEC_DEV_OK) {
+        return ESP_FAIL;
+    }
+    out->volume = requested;
+    ESP_LOGI(TAG, "PLAYER_VOLUME percent=%d", requested);
     return ESP_OK;
 }
 
@@ -864,7 +916,7 @@ static bool player_handle_pause(media_output_t *out, esp_err_t *result)
         return false;
     }
     if (reopen_speaker) {
-        const esp_err_t open_result = player_speaker_open(out, NULL, 0);
+        const esp_err_t open_result = player_speaker_open(out, NULL);
         if (open_result != ESP_OK) {
             *result = open_result;
             return false;
@@ -874,13 +926,13 @@ static bool player_handle_pause(media_output_t *out, esp_err_t *result)
     return true;
 }
 
-esp_err_t media_wav_player_play(const char *path, int volume,
+esp_err_t media_wav_player_play(const char *path,
                                 SemaphoreHandle_t filesystem_mutex)
 {
     if (path == NULL || filesystem_mutex == NULL ||
         (!path_is_under_mount(path, BSP_SD_MOUNT_POINT) &&
          !path_is_under_mount(path, STORAGE_USB_MOUNT_POINT)) ||
-        strlen(path) >= MEDIA_PATH_MAX_LEN || volume < 0 || volume > 100) {
+        strlen(path) >= MEDIA_PATH_MAX_LEN) {
         return ESP_ERR_INVALID_ARG;
     }
     if (!claim_player()) {
@@ -891,7 +943,6 @@ esp_err_t media_wav_player_play(const char *path, int volume,
     FILE *file = NULL;
     media_output_t output = {
         .filesystem_mutex = filesystem_mutex,
-        .volume = volume,
     };
 
     if (!player_lock_acquire(&output)) {
@@ -927,7 +978,7 @@ esp_err_t media_wav_player_play(const char *path, int volume,
         .channel_mask = 0,
         .mclk_multiple = 0,
     };
-    if (player_speaker_open(&output, &sample_info, volume) != ESP_OK) {
+    if (player_speaker_open(&output, &sample_info) != ESP_OK) {
         result = ESP_FAIL;
         goto cleanup;
     }
@@ -951,7 +1002,8 @@ esp_err_t media_wav_player_play(const char *path, int volume,
         if (!player_handle_pause(&output, &result)) {
             break;
         }
-        if (esp_codec_dev_write(output.speaker, s_wav_block,
+        if (player_apply_requested_volume(&output) != ESP_OK ||
+            esp_codec_dev_write(output.speaker, s_wav_block,
                                 (int)block_size) != ESP_CODEC_DEV_OK) {
             result = ESP_FAIL;
             break;
@@ -1036,13 +1088,12 @@ static uint32_t player_pcm_to_s16(uint8_t *pcm, uint32_t bytes, uint8_t bits)
 }
 
 esp_err_t media_audio_player_play(const char *path, media_file_type_t type,
-                                  int volume,
                                   SemaphoreHandle_t filesystem_mutex)
 {
     if (path == NULL || filesystem_mutex == NULL ||
         (!path_is_under_mount(path, BSP_SD_MOUNT_POINT) &&
          !path_is_under_mount(path, STORAGE_USB_MOUNT_POINT)) ||
-        strlen(path) >= MEDIA_PATH_MAX_LEN || volume < 0 || volume > 100) {
+        strlen(path) >= MEDIA_PATH_MAX_LEN) {
         return ESP_ERR_INVALID_ARG;
     }
     esp_audio_simple_dec_type_t decoder_type;
@@ -1066,7 +1117,6 @@ esp_err_t media_audio_player_play(const char *path, media_file_type_t type,
     uint8_t decoded_bits = 16;
     media_output_t output = {
         .filesystem_mutex = filesystem_mutex,
-        .volume = volume,
     };
 
     if (!player_lock_acquire(&output)) {
@@ -1203,8 +1253,7 @@ esp_err_t media_audio_player_play(const char *path, media_file_type_t type,
                         .channel_mask = 0,
                         .mclk_multiple = 0,
                     };
-                    if (player_speaker_open(&output, &sample_info, volume) !=
-                        ESP_OK) {
+                    if (player_speaker_open(&output, &sample_info) != ESP_OK) {
                         result = ESP_FAIL;
                         goto cleanup;
                     }
@@ -1223,7 +1272,8 @@ esp_err_t media_audio_player_play(const char *path, media_file_type_t type,
                                                    frame.decoded_size,
                                                    decoded_bits);
                 }
-                if (frame.decoded_size > output_capacity ||
+                if (player_apply_requested_volume(&output) != ESP_OK ||
+                    frame.decoded_size > output_capacity ||
                     esp_codec_dev_write(output.speaker, frame.buffer,
                                         (int)write_size) !=
                         ESP_CODEC_DEV_OK) {

@@ -22,16 +22,17 @@ A native ESP-IDF application for the M5Stack Tab5, built on Espressif's Tab5 BSP
 The home screen uses a light, single-accent palette: a large Xiaozhi card, a wide Music card, a narrower Pictures card, a wide Device Control banner, and a Settings gear in the top bar. The top bar also carries Wi-Fi and battery indicators. Each module opens its own page with a compact back button.
 
 - **Xiaozhi** opens and manages the voice conversation.
-- **Music** lists local audio files.
+- **Music** lists local audio files and provides volume and repeat controls.
 - **Pictures** lists local JPEG files.
 - **Device Control** contains the Tonybot remote.
-- **Settings** contains Wi-Fi setup, display brightness, hardware diagnostics, and the media-upload address.
+- **Settings** contains Wi-Fi setup, display brightness and volume, hardware diagnostics, and the media-upload address.
 
 ### Xiaozhi voice assistant
 
 - Opening the Xiaozhi page starts a hands-free conversation; leaving the page disconnects it.
 - The Reactivate button acknowledges an already active connection attempt, and it queues a new attempt only when the connection is idle.
-- Spoken replies use the Tab5 speaker. The Xiaozhi transport remains connected while local music controlled by Xiaozhi is playing.
+- Spoken replies use the Tab5 speaker at the shared volume level. Xiaozhi can change that level by voice through the `self.audio_speaker.set_volume` MCP tool.
+- The Xiaozhi transport remains connected while local music controlled by Xiaozhi is playing.
 - The native MCP engine exposes the Tab5 tools listed under [Xiaozhi MCP tools](#xiaozhi-mcp-tools).
 
 ### Music
@@ -42,6 +43,9 @@ The home screen uses a light, single-accent palette: a large Xiaozhi card, a wid
   - **WAV**: RIFF/WAVE PCM, 48 kHz, mono, signed 16-bit.
   - **OGG/Vorbis, Ogg Opus, MP3, FLAC, M4A/AAC, AAC**: decoded through Espressif's simple-decoder path.
 - Playback is streamed from the mounted volume. Output is one or two channels and the speaker path is 16-bit PCM.
+- The Music page has `-` / `+` volume buttons with a percentage readout; each press changes the output level by 10 percent. The Settings page exposes the same volume control, and Xiaozhi replies use the same level. Volume takes effect during active Music playback.
+- `单曲循环` repeats the current track. `列表循环` advances to the next audio file in the current catalog order and wraps after the last file. The active repeat button is highlighted; tapping it again returns to one-shot playback. Repeat modes apply to Music-page playback only, not to tracks requested through Xiaozhi, and a playback error ends repetition instead of retrying.
+- Volume and repeat mode are runtime settings: after a reboot, volume returns to 50% and repeat returns to one-shot playback.
 - FLAC's 16/24/32-bit decoder output is accepted; 24-bit and 32-bit samples are downconverted to 16-bit before the speaker write. This matches the board's verified 16-bit I2S path and supports high-resolution FLAC, including the 48 kHz, stereo, 24-bit track that was used for validation.
 - OGG output and the named 24-bit FLAC have been confirmed on hardware. WAV is implemented but not separately listed here as recently confirmed. Other MP3/FLAC/M4A/AAC files, higher sample rates, and multichannel FLAC still need wider coverage; the player accepts one or two channels.
 
@@ -98,6 +102,7 @@ The robot-side program implementing this protocol is not part of this repository
 
 - Wi-Fi setup with the official 70-key Tab5 keyboard and the LVGL on-screen keyboard. Saved credentials can be stored in NVS.
 - Display-brightness slider; the Xiaozhi brightness tool also updates this setting.
+- Volume `-` / `+` buttons with a percentage readout, shared with Music playback and Xiaozhi replies.
 - One-shot audio and SD-card diagnostic action.
 - Current media-upload address when Wi-Fi has an IPv4 address.
 - In the top bar, Wi-Fi and INA226 battery status are shown; the battery monitor is initialized during startup.
@@ -110,17 +115,18 @@ The 28 px face (media lists and the Xiaozhi status line) includes the complete G
 
 ## Xiaozhi MCP tools
 
-The native MCP engine registers seven tools:
+The native MCP engine registers eight tools:
 
-- `tab5_get_device_status` - Wi-Fi state and display brightness.
+- `tab5_get_device_status` - Wi-Fi state, display brightness, and speaker volume.
 - `tab5_set_display_brightness` - set backlight percentage from 10 to 100.
+- `self.audio_speaker.set_volume` - set speaker volume from 0 to 100; the value applies to Xiaozhi replies and local music, and also updates the Settings and Music labels.
 - `tab5_robot_action` - run action group 0-158; waits up to 800 ms for `OK`/`ERR`. A missing reply is reported as a long-running action rather than a hard failure.
 - `tab5_robot_check_link` - probe the robot and return its IP or a failure reason.
 - `tab5_music_list` - list up to 32 local audio files from the Xiaozhi-page scan.
 - `tab5_music_play` - resolve a 1-based `index` or file-name `query` and queue playback after the spoken reply.
 - `tab5_music_stop` - queue a stop of the Xiaozhi-controlled track.
 
-The MCP engine logs `MCP_ENGINE_READY tools=7` when it starts.
+The MCP engine logs `MCP_ENGINE_READY tools=8` when it starts.
 
 ## ESP-Hosted / ESP32-C6 compatibility
 
@@ -136,21 +142,21 @@ HTTP_BOOTSTRAP_FAILED result=ESP_ERR_HTTP_CONNECT
 
 ## Current build
 
-The current board image is the 2026-12-20 build:
+The current board image is the 2026-12-20 voice-volume build, which adds the Xiaozhi `self.audio_speaker.set_volume` MCP tool (embedded App version `421a768-dirty`):
 
-- Application size: 5,612,368 bytes (0x55A350).
-- Application SHA-256: `FB54230233FE7AC44E822E8A91CAB904E990B4449CDA821E630647B6BB47D4D3`.
-- ELF SHA-256: `565B5E288FDBB4949678678F0CEDCB22B22BFF98F1FBDFC078381CF99E0DF74D`.
-- App partition free space: 679,088 bytes (0xA5CB0, about 11%).
-- Written to COM6 `ota_0` at `0x20000`; `write-flash` and an independent `verify-flash` passed. A 20-second boot log confirms the display, official keyboard, and no panic or reset loop.
-- The final image does not contain the temporary diagnostic auto-play hook. The named 48 kHz / stereo / 24-bit FLAC, OGG, music/picture upload, catalog paging, and the physical keyboard were confirmed on hardware during this development line; the final production image uses the same audio code and passed flash/boot verification.
+- Application size: 5,618,448 bytes (0x55BB10).
+- Application SHA-256: `48D9840E1C1EE2E46470A83E14FFFB2F1EFA0C81EEF73359C04DAB7BB35DB6F5`.
+- ELF SHA-256: `8C5B9D1E4DE100952D5FEDC56F817B9F8F1A2C1A9B37E27310AE52990A7648BC`.
+- App partition free space: 673,008 bytes (0xA44F0, about 10.7%).
+- Flashed to COM6 `ota_0` at `0x20000` on 2026-12-20 21:51–21:52 (Asia/Shanghai); `write-flash`, an independent `verify-flash`, and a 20-second boot check passed. The boot log confirms App version `421a768-dirty`, ELF SHA-256 prefix `8c5b9d1e4`, display initialization, `AUDIO_VOLUME percent=50`, and no panic or reboot loop. The keyboard was not detected on this boot (I2C initialization failed); the touch keyboard remains available.
+- The user confirmed that this build passed on-device verification on 2026-12-20, including Xiaozhi voice control of the speaker volume. The boot capture did not open a Xiaozhi session, so the captured log contains no MCP invocation lines. Previous hardware confirmations of the named 24-bit FLAC, OGG, upload, catalog paging, and physical keyboard were made on earlier images and do not automatically apply to this build.
 
 Version archive (outside the repository):
 
-- `../artifacts/Tab5-home-control-1ee36ac-flac-24bit-fix-20261220/`
-- `../artifacts/Tab5-home-control-1ee36ac-flac-24bit-fix-20261220.zip`
+- `../artifacts/Tab5-home-control-421a768-voice-volume-20261220/`
+- `../artifacts/Tab5-home-control-421a768-voice-volume-20261220.zip`
 
-The archive contains the app image and ELF, bootloader/partition files, build/flash/verify/boot logs, FLAC before/after diagnostic logs, and SHA-256 checksums.
+The archive contains the app image and ELF, bootloader/partition files, build/flash/verify/boot logs, SHA-256 checksums, and the build and flash records.
 
 ## Build and flash
 
@@ -187,10 +193,11 @@ Development images have only been written to `ota_0`. OTA update and rollback ar
 - **Video playback** is not implemented. The ESP32-P4's decoder limits, display-path constraints, and possible prepared-file options are recorded in [VIDEO_FEASIBILITY.md](docs/VIDEO_FEASIBILITY.md). The current focus is audio and pictures.
 - **Robot vision** is a plan only, not implemented. The proposed ESP32 camera -> Orin Nano -> TonyBot pipeline is recorded in [ROBOT_VISION_PLAN.md](docs/ROBOT_VISION_PLAN.md).
 - **Audio coverage**: WAV is limited to 48 kHz mono 16-bit; compressed formats accept one or two channels. High sample rates, multichannel FLAC, and unusual M4A container layouts remain to be tested.
+- **Volume and repeat controls**: volume and repeat mode are runtime settings and are not persisted across reboots.
 - **Pictures**: baseline JPEG only; extreme-aspect images and images smaller than 1280 pixels on the long edge can still be upscaled. Full-screen sharpness after the latest decode-buffer change needs a final visual confirmation.
 - **Upload**: manual Scan is required after uploads; the server is plain HTTP with a convenience token, not TLS or strong authentication. Concurrency with Xiaozhi, large uploads, and low-memory margins need more testing.
 - **SD cards**: mount, media scan, upload writes, and catalog paging have been user-confirmed, but hot-swap, full-card, and 1024-entry stress testing remain open. The probe never formats a card.
-- **Flash headroom**: the app partition is about 11% free. Further font expansion or additional decoders need a size review.
+- **Flash headroom**: the app partition is about 10.7% free. Further font expansion or additional decoders need a size review.
 - **ESP32-C6 firmware**: upgrade the coprocessor firmware and then remove the SDIO compatibility shim described above.
 - **Robot side**: stop is queued, not preemptive; the UDP protocol has no authentication; multiple-robot selection is not implemented.
 - **Validation**: broader MP3/FLAC/M4A/AAC files, long/back-to-back Xiaozhi replies, and final visual checks of the light UI and fullscreen photos remain useful regression coverage.

@@ -46,6 +46,10 @@ typedef enum {
     TAB5_UI_MEDIA_ACTION_SELECT_ITEM,
     TAB5_UI_MEDIA_ACTION_PAGE_PREV,
     TAB5_UI_MEDIA_ACTION_PAGE_NEXT,
+    TAB5_UI_MEDIA_ACTION_VOLUME_DOWN,
+    TAB5_UI_MEDIA_ACTION_VOLUME_UP,
+    TAB5_UI_MEDIA_ACTION_LOOP_SINGLE,
+    TAB5_UI_MEDIA_ACTION_LOOP_LIST,
 } tab5_ui_media_action_t;
 
 /* The catalog can be large, but only one small page of LVGL rows is built. */
@@ -119,6 +123,12 @@ void tab5_ui_shell_set_display_brightness(int percent);
 /** Register media-page events. Call while holding the BSP LVGL lock. */
 void tab5_ui_shell_set_media_event_callback(
     tab5_ui_media_event_cb_t callback, void *user_data);
+
+/** Synchronize the Settings and Music volume labels (0-100), holding LVGL. */
+void tab5_ui_shell_set_audio_volume(int percent);
+
+/** Highlight the active Music loop mode; both false means play once. */
+void tab5_ui_shell_set_media_loop_modes(bool single_loop, bool list_loop);
 
 /** Register Wi-Fi and diagnostics actions from the Settings page. */
 void tab5_ui_shell_set_wifi_action_callback(
