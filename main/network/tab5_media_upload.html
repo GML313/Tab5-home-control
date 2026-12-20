@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tab5 文件上传</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg-top: #f8fafc;
+    --bg-bottom: #eef3f8;
+    --surface: #ffffff;
+    --surface-alt: #f8fafc;
+    --border: #e2eaf2;
+    --text: #1f2937;
+    --muted: #5b6675;
+    --accent: #0369a1;
+    --accent-soft: #e0f2fe;
+    --ok: #15803d;
+    --err: #b91c1c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    color: var(--text);
+    background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom));
+    font-size: 16px;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 30px 18px 56px; }
+  header { padding: 4px 4px 18px; }
+  h1 { margin: 0 0 8px; font-size: 30px; letter-spacing: -0.02em; }
+  header p { margin: 0; color: var(--muted); line-height: 1.55; }
+  .notice {
+    margin: 0 0 18px;
+    padding: 13px 16px;
+    border-radius: 14px;
+    background: #fff7ed;
+    color: #9a3412;
+    border: 1px solid #fed7aa;
+    line-height: 1.5;
+  }
+  .hidden { display: none !important; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 22px;
+    box-shadow: 0 18px 40px rgba(15, 23, 42, 0.06);
+    padding: 22px;
+    margin-top: 18px;
+  }
+  .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .section-head h2 { margin: 0; font-size: 22px; }
+  .section-head p { margin: 6px 0 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
+  .dropzone {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-height: 112px;
+    padding: 18px;
+    text-align: center;
+    color: var(--accent);
+    background: var(--surface-alt);
+    border: 1.5px dashed #b9d6ea;
+    border-radius: 16px;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+    user-select: none;
+  }
+  .dropzone:hover, .dropzone.dragging {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+  }
+  .dropzone:active { transform: scale(0.995); }
+  .dropzone strong { font-size: 17px; }
+  .dropzone span { color: var(--muted); font-size: 13px; line-height: 1.45; }
+  input[type="file"] { display: none; }
+  .progress-list { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 9px; }
+  .file-row {
+    padding: 11px 12px;
+    border-radius: 13px;
+    background: var(--surface-alt);
+    border: 1px solid var(--border);
+  }
+  .file-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+  .file-state { flex: none; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .file-state.ok { color: var(--ok); }
+  .file-state.err { color: var(--err); }
+  .bar { height: 5px; background: #e5edf5; border-radius: 9px; margin-top: 9px; overflow: hidden; }
+  .bar i { display: block; width: 0; height: 100%; background: var(--accent); border-radius: 9px; transition: width 0.15s ease; }
+  .file-detail { min-height: 0; margin-top: 6px; color: var(--muted); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+  .file-detail:empty { display: none; }
+  footer { margin-top: 20px; padding: 0 4px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+  @media (max-width: 520px) {
+    main { padding: 22px 12px 42px; }
+    h1 { font-size: 26px; }
+    .card { padding: 16px; border-radius: 18px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Tab5 文件上传</h1>
+    <p>通过 Wi-Fi 把音乐或图片保存到 Tab5 的 SD 卡。</p>
+  </header>
+  <div id="token-warning" class="notice hidden">请使用 Tab5 设置页中显示的上传地址打开本页。</div>
+
+  <section class="card">
+    <div class="section-head">
+      <div>
+        <h2>音乐</h2>
+        <p>MP3 / FLAC / M4A / AAC / OGG / Opus / WAV</p>
+      </div>
+    </div>
+    <label class="dropzone" for="music-input" data-kind="music">
+      <strong>选择或拖入音乐文件</strong>
+      <span>支持多选；写入 SD 卡的 Music 文件夹</span>
+    </label>
+    <input id="music-input" type="file" multiple accept=".mp3,.flac,.m4a,.aac,.ogg,.opus,.wav,audio/*">
+    <ul id="music-progress" class="progress-list"></ul>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <div>
+        <h2>图片</h2>
+        <p>JPG / JPEG；上传前自动缩到长边 1280 并转为 baseline JPEG</p>
+      </div>
+    </div>
+    <label class="dropzone" for="picture-input" data-kind="pictures">
+      <strong>选择或拖入图片</strong>
+      <span>支持多选；写入 SD 卡的 Pictures 文件夹</span>
+    </label>
+    <input id="picture-input" type="file" multiple accept=".jpg,.jpeg,image/jpeg">
+    <ul id="picture-progress" class="progress-list"></ul>
+  </section>
+
+  <footer>上传完成后，请回到 Tab5 的音乐或图片页点“扫描”。上传期间本地音乐可能会停止播放。</footer>
+</main>
+<script>
+(() => {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('t') || '';
+  const warning = document.getElementById('token-warning');
+  const inputs = {
+    music: document.getElementById('music-input'),
+    pictures: document.getElementById('picture-input')
+  };
+  const lists = {
+    music: document.getElementById('music-progress'),
+    pictures: document.getElementById('picture-progress')
+  };
+  const queue = [];
+  const encoder = new TextEncoder();
+  const musicExt = new Set(['mp3', 'flac', 'm4a', 'aac', 'ogg', 'opus', 'wav']);
+  let running = false;
+
+  if (!token) {
+    warning.classList.remove('hidden');
+    for (const input of Object.values(inputs)) input.disabled = true;
+  }
+
+  function extOf(name) {
+    const dot = name.lastIndexOf('.');
+    return dot >= 0 ? name.slice(dot + 1).toLowerCase() : '';
+  }
+
+  function fitName(name, maxBytes = 140) {
+    const dot = name.lastIndexOf('.');
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : '';
+    const chars = Array.from(stem);
+    while (chars.length && encoder.encode(chars.join('') + ext).length > maxBytes) chars.pop();
+    return (chars.join('') || 'upload') + ext;
+  }
+
+  function addRow(kind, name) {
+    const li = document.createElement('li');
+    li.className = 'file-row';
+    const top = document.createElement('div');
+    top.className = 'file-top';
+    const label = document.createElement('span');
+    label.className = 'file-name';
+    label.textContent = name;
+    const state = document.createElement('span');
+    state.className = 'file-state';
+    state.textContent = '等待';
+    top.append(label, state);
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    const fill = document.createElement('i');
+    bar.append(fill);
+    const detail = document.createElement('div');
+    detail.className = 'file-detail';
+    li.append(top, bar, detail);
+    lists[kind].append(li);
+    return { state, fill, detail };
+  }
+
+  function setRow(row, state, text, percent, cls) {
+    row.state.textContent = state;
+    row.state.className = 'file-state' + (cls ? ' ' + cls : '');
+    row.detail.textContent = text || '';
+    if (typeof percent === 'number') {
+      row.fill.style.width = Math.max(0, Math.min(100, percent)) + '%';
+    }
+  }
+
+  async function normalizeJpeg(file) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.decoding = 'async';
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = () => reject(new Error('图片解码失败'));
+        img.src = url;
+      });
+      const maxEdge = 1280;
+      const w0 = img.naturalWidth;
+      const h0 = img.naturalHeight;
+      if (!w0 || !h0) throw new Error('图片尺寸无效');
+      const scale = Math.min(1, maxEdge / Math.max(w0, h0));
+      const w = Math.max(1, Math.round(w0 * scale));
+      const h = Math.max(1, Math.round(h0 * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) throw new Error('无法创建画布');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
+      if (!blob) throw new Error('JPEG 转换失败');
+      const base = file.name.replace(/.[^.]+$/, '');
+      return {
+        blob,
+        name: base + '.jpg',
+        note: w0 + 'x' + h0 + ' → ' + w + 'x' + h + '，' + Math.round(blob.size / 1024) + ' KB'
+      };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function uploadBlob(blob, name, kind, row) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const url = '/api/upload?kind=' + encodeURIComponent(kind) +
+                  '&t=' + encodeURIComponent(token);
+      xhr.open('POST', url);
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(fitName(name)));
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) {
+          const percent = (event.loaded / event.total) * 100;
+          setRow(row, '上传中', Math.round(percent) + '%', percent, '');
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          setRow(row, '完成', '', 100, 'ok');
+          resolve();
+          return;
+        }
+        let message = 'HTTP ' + xhr.status;
+        try {
+          const parsed = JSON.parse(xhr.responseText);
+          if (parsed && parsed.error) message = parsed.error;
+        } catch (_) { /* keep the status text */ }
+        if (xhr.status === 403) message = '上传地址无效，请重新打开设备显示的上传地址';
+        else if (xhr.status === 413) message = '文件太大或 SD 卡空间不足';
+        else if (xhr.status === 503) message = 'SD 卡未就绪或存储忙，请稍后重试';
+        else if (xhr.status === 409) message = '同名文件已存在';
+        reject(new Error(message));
+      };
+      xhr.onerror = () => reject(new Error('网络错误'));
+      xhr.send(blob);
+    });
+  }
+
+  async function pump() {
+    if (running) return;
+    running = true;
+    while (queue.length) {
+      const job = queue.shift();
+      const row = addRow(job.kind, job.name);
+      try {
+        if (!token) throw new Error('缺少上传口令');
+        let blob = job.file;
+        let name = job.file.name;
+        if (job.kind === 'pictures') {
+          if (!['jpg', 'jpeg'].includes(extOf(name))) {
+            throw new Error('仅支持 JPG/JPEG 图片');
+          }
+          setRow(row, '处理中', '正在缩放并转成 JPEG', 0, '');
+          const normalized = await normalizeJpeg(job.file);
+          blob = normalized.blob;
+          name = normalized.name;
+          row.detail.textContent = normalized.note;
+        }
+        setRow(row, '上传中', '', 0, '');
+        await uploadBlob(blob, name, job.kind, row);
+      } catch (error) {
+        setRow(row, '失败', error && error.message ? error.message : '上传失败', 0, 'err');
+      }
+    }
+    running = false;
+  }
+
+  function enqueue(kind, fileList) {
+    if (!token) {
+      warning.classList.remove('hidden');
+      return;
+    }
+    for (const file of Array.from(fileList)) {
+      if (kind === 'music' && !musicExt.has(extOf(file.name))) {
+        const row = addRow(kind, file.name);
+        setRow(row, '失败', '不支持的音乐格式', 0, 'err');
+        continue;
+      }
+      queue.push({ kind, file, name: file.name });
+    }
+    pump();
+  }
+
+  for (const [kind, input] of Object.entries(inputs)) {
+    input.addEventListener('change', () => {
+      enqueue(kind, input.files);
+      input.value = '';
+    });
+    const zone = document.querySelector('.dropzone[data-kind="' + kind + '"]');
+    if (!zone) continue;
+    ['dragenter', 'dragover'].forEach((evt) => {
+      zone.addEventListener(evt, (event) => {
+        event.preventDefault();
+        zone.classList.add('dragging');
+      });
+    });
+    ['dragleave', 'drop'].forEach((evt) => {
+      zone.addEventListener(evt, (event) => {
+        event.preventDefault();
+        zone.classList.remove('dragging');
+      });
+    });
+    zone.addEventListener('drop', (event) => {
+      if (event.dataTransfer) enqueue(kind, event.dataTransfer.files);
+    });
+  }
+})();
+</script>
+</body>
+</html>

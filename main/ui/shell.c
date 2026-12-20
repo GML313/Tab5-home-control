@@ -1,4 +1,5 @@
 #include "shell.h"
+#include "tab5_ui_icons.h"
 
 #include "sdkconfig.h"
 #include "device_control/tab5_device_control.h"
@@ -19,8 +20,9 @@ LV_FONT_DECLARE(lv_font_montserrat_28);
 LV_FONT_DECLARE(lv_font_montserrat_14);
 
 #define TAB5_UI_MODULE_COUNT 5
-#define TAB5_UI_MEDIA_MAX_ITEMS 32
+#define TAB5_UI_MEDIA_ACTION_CONTEXT_COUNT 4
 #define TAB5_UI_MEDIA_LABEL_MAX 256
+#define TAB5_UI_UPLOAD_LABEL_MAX 160
 #define TAB5_UI_PICTURE_PATH_MAX 512
 #define TAB5_UI_WIFI_BUTTON_COUNT 6
 #define TAB5_UI_WIFI_SSID_MAX_LEN 32
@@ -28,25 +30,49 @@ LV_FONT_DECLARE(lv_font_montserrat_14);
 #define TAB5_UI_ROBOT_BUTTON_COUNT 18
 #define TAB5_UI_TOP_BAR_MARGIN 48
 #define TAB5_UI_TOP_STATUS_WIDTH 200
-#define TAB5_UI_TOUCH_STATUS_WIDTH 206
-#define TAB5_UI_TOP_STATUS_GAP 16
+#define TAB5_UI_HOME_SETTINGS_SIZE 52
+#define TAB5_UI_HOME_SETTINGS_GAP 24
+#define TAB5_UI_CARD_RADIUS 28
+#define TAB5_UI_CONTROL_RADIUS 12
+#define TAB5_UI_SMALL_RADIUS 16
+
+/* Light, single-accent palette used by the shell. */
+#define TAB5_UI_COLOR_BG_TOP 0xF8FAFC
+#define TAB5_UI_COLOR_BG_BOTTOM 0xEEF3F8
+#define TAB5_UI_COLOR_SURFACE 0xFFFFFF
+#define TAB5_UI_COLOR_SURFACE_ALT 0xF8FAFC
+#define TAB5_UI_COLOR_SURFACE_TINT 0xF1FAFF
+#define TAB5_UI_COLOR_BORDER 0xE2EAF2
+#define TAB5_UI_COLOR_BORDER_STRONG 0xD8E2EC
+#define TAB5_UI_COLOR_TEXT 0x1F2937
+#define TAB5_UI_COLOR_TEXT_SECONDARY 0x5B6675
+#define TAB5_UI_COLOR_TEXT_MUTED 0x94A3B8
+#define TAB5_UI_COLOR_ACCENT 0x0369A1
+#define TAB5_UI_COLOR_ACCENT_TINT 0xE0F2FE
+#define TAB5_UI_COLOR_ACCENT_TINT3 0xC3E7FC
+#define TAB5_UI_COLOR_ACCENT_PRESSED 0x075985
+#define TAB5_UI_COLOR_ACCENT_PRESSED_TEXT 0xFFFFFF
+#define TAB5_UI_COLOR_PRESSED 0xE8F1F8
+#define TAB5_UI_COLOR_DANGER 0xB91C1C
+#define TAB5_UI_COLOR_DANGER_BG 0xFEF2F2
+#define TAB5_UI_COLOR_DANGER_BORDER 0xFCA5A5
+#define TAB5_UI_COLOR_WARNING 0xB45309
+#define TAB5_UI_COLOR_SUCCESS 0x15803D
+#define TAB5_UI_COLOR_DECOR 0xCDE8F9
+#define TAB5_UI_COLOR_PREVIEW_BG 0x111827
+#define TAB5_UI_COLOR_PREVIEW_BORDER 0x334155
+#define TAB5_UI_COLOR_SHADOW 0x0F172A
 
 #if CONFIG_TAB5_HMI_LANG_ZH_CN
-#define TAB5_UI_HOME_HEADING "TAB5 控制"
-#define TAB5_UI_HOME_HINT "点按"
-#define TAB5_UI_TOUCH_STATUS "点按"
-#define TAB5_UI_CARD_ACTION "使用"
-#define TAB5_UI_HOME_FOOTER "点按使用"
-#define TAB5_UI_BACK_LABEL "返回"
-#define TAB5_UI_SECTION_LABEL "TAB5"
+#define TAB5_UI_HOME_VOICE_BRAND "小智"
+#define TAB5_UI_MEDIA_SCAN "扫描"
+#define TAB5_UI_MEDIA_STOP "停止"
+#define TAB5_UI_MEDIA_NOT_READY "SD卡未就绪"
 #else
-#define TAB5_UI_HOME_HEADING "TAB5 HMI"
-#define TAB5_UI_HOME_HINT "Choose a module"
-#define TAB5_UI_TOUCH_STATUS "TOUCH INPUT"
-#define TAB5_UI_CARD_ACTION "OPEN"
-#define TAB5_UI_HOME_FOOTER "Tap a card to open"
-#define TAB5_UI_BACK_LABEL "BACK HOME"
-#define TAB5_UI_SECTION_LABEL "TAB5 HMI"
+#define TAB5_UI_HOME_VOICE_BRAND "Xiaozhi"
+#define TAB5_UI_MEDIA_SCAN "SCAN"
+#define TAB5_UI_MEDIA_STOP "STOP"
+#define TAB5_UI_MEDIA_NOT_READY "SD CARD NOT READY"
 #endif
 
 typedef struct tab5_ui_shell_state tab5_ui_shell_state_t;
@@ -113,8 +139,12 @@ struct tab5_ui_page {
     char wifi_access_point_ssids[TAB5_UI_WIFI_MAX_ACCESS_POINTS]
                                 [TAB5_UI_WIFI_SSID_MAX_LEN + 1U];
     char picture_path[TAB5_UI_PICTURE_PATH_MAX];
-    tab5_ui_media_event_context_t action_contexts[2];
-    tab5_ui_media_item_context_t item_contexts[TAB5_UI_MEDIA_MAX_ITEMS];
+    tab5_ui_media_event_context_t
+        action_contexts[TAB5_UI_MEDIA_ACTION_CONTEXT_COUNT];
+    tab5_ui_media_item_context_t item_contexts[TAB5_UI_MEDIA_PAGE_SIZE];
+    lv_obj_t *media_prev_button;
+    lv_obj_t *media_next_button;
+    lv_obj_t *upload_label;
     tab5_ui_wifi_action_context_t wifi_action_contexts[TAB5_UI_WIFI_BUTTON_COUNT];
     tab5_ui_wifi_ap_context_t wifi_ap_contexts[TAB5_UI_WIFI_MAX_ACCESS_POINTS];
     tab5_ui_voice_action_context_t
@@ -124,8 +154,6 @@ struct tab5_ui_page {
 struct tab5_ui_shell_state {
     lv_obj_t *root;
     lv_obj_t *home_view;
-    lv_obj_t *touch_status_label;
-    lv_obj_t *touch_status_dot;
     lv_obj_t *system_status_panel;
     lv_obj_t *system_wifi_label;
     lv_obj_t *system_wifi_off_label;
@@ -150,23 +178,22 @@ struct tab5_ui_shell_state {
 typedef struct {
     tab5_ui_module_id_t id;
     const char *title;
-    const char *subtitle;
     uint32_t accent_hex;
 } tab5_ui_module_t;
 
 static const tab5_ui_module_t s_modules[TAB5_UI_MODULE_COUNT] = {
 #if CONFIG_TAB5_HMI_LANG_ZH_CN
-    {TAB5_UI_MODULE_VOICE_ASSISTANT, "小智 / 语音助手", "语音", 0x38BDF8},
-    {TAB5_UI_MODULE_MUSIC,           "音乐",            "播放", 0xA78BFA},
-    {TAB5_UI_MODULE_PICTURES,        "图片",            "浏览", 0xFB7185},
-    {TAB5_UI_MODULE_DEVICE_CONTROL,  "设备控制",        "控制", 0x34D399},
-    {TAB5_UI_MODULE_SETTINGS,         "设置",            "设置", 0xFBBF24},
+    {TAB5_UI_MODULE_VOICE_ASSISTANT, "语音助手",   TAB5_UI_COLOR_ACCENT},
+    {TAB5_UI_MODULE_MUSIC,           "音乐",       TAB5_UI_COLOR_ACCENT},
+    {TAB5_UI_MODULE_PICTURES,        "图片",       TAB5_UI_COLOR_ACCENT},
+    {TAB5_UI_MODULE_DEVICE_CONTROL,  "设备控制",   TAB5_UI_COLOR_ACCENT},
+    {TAB5_UI_MODULE_SETTINGS,        "设置",       TAB5_UI_COLOR_ACCENT},
 #else
-    {TAB5_UI_MODULE_VOICE_ASSISTANT, "Xiaozhi / Voice", "VOICE",      0x38BDF8},
-    {TAB5_UI_MODULE_MUSIC,           "Music",           "LISTEN",     0xA78BFA},
-    {TAB5_UI_MODULE_PICTURES,        "Pictures",        "GALLERY",    0xFB7185},
-    {TAB5_UI_MODULE_DEVICE_CONTROL,  "Device Control",  "SMART HOME", 0x34D399},
-    {TAB5_UI_MODULE_SETTINGS,         "Settings",        "OPTIONS",    0xFBBF24},
+    {TAB5_UI_MODULE_VOICE_ASSISTANT, "Voice",          TAB5_UI_COLOR_ACCENT},
+    {TAB5_UI_MODULE_MUSIC,           "Music",          TAB5_UI_COLOR_ACCENT},
+    {TAB5_UI_MODULE_PICTURES,        "Pictures",       TAB5_UI_COLOR_ACCENT},
+    {TAB5_UI_MODULE_DEVICE_CONTROL,  "Device Control", TAB5_UI_COLOR_ACCENT},
+    {TAB5_UI_MODULE_SETTINGS,        "Settings",       TAB5_UI_COLOR_ACCENT},
 #endif
 };
 
@@ -370,17 +397,91 @@ static lv_obj_t *create_panel(lv_obj_t *parent, lv_coord_t x, lv_coord_t y,
     return panel;
 }
 
+static void apply_card_shadow(lv_obj_t *panel)
+{
+    lv_obj_set_style_shadow_width(panel, 28, LV_PART_MAIN);
+    lv_obj_set_style_shadow_color(panel,
+                                  lv_color_hex(TAB5_UI_COLOR_SHADOW),
+                                  LV_PART_MAIN);
+    lv_obj_set_style_shadow_opa(panel, LV_OPA_20, LV_PART_MAIN);
+    lv_obj_set_style_shadow_offset_y(panel, 8, LV_PART_MAIN);
+}
+
+static lv_obj_t *create_card_panel(lv_obj_t *parent, lv_coord_t x,
+                                   lv_coord_t y, lv_coord_t width,
+                                   lv_coord_t height, uint32_t background_hex,
+                                   uint32_t border_hex, lv_coord_t radius)
+{
+    lv_obj_t *panel = create_panel(parent, x, y, width, height,
+                                   background_hex, border_hex, radius);
+    apply_card_shadow(panel);
+    return panel;
+}
+
+static lv_obj_t *create_circle(lv_obj_t *parent, lv_coord_t center_x,
+                               lv_coord_t center_y, lv_coord_t radius,
+                               uint32_t background_hex)
+{
+    lv_obj_t *circle = lv_obj_create(parent);
+    lv_obj_set_pos(circle, center_x - radius, center_y - radius);
+    lv_obj_set_size(circle, radius * 2, radius * 2);
+    lv_obj_set_scrollable(circle, false);
+    lv_obj_set_clickable(circle, false);
+    lv_obj_set_style_bg_color(circle, lv_color_hex(background_hex),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(circle, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(circle, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(circle, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(circle, 0, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(circle, 0, LV_PART_MAIN);
+    return circle;
+}
+
+static lv_obj_t *create_icon(lv_obj_t *parent, const lv_image_dsc_t *image,
+                             lv_coord_t x, lv_coord_t y, uint32_t color_hex)
+{
+    lv_obj_t *icon = lv_image_create(parent);
+    lv_image_set_src(icon, image);
+    lv_obj_set_pos(icon, x, y);
+    lv_obj_set_clickable(icon, false);
+    lv_obj_set_style_image_recolor(icon, lv_color_hex(color_hex),
+                                   LV_PART_MAIN);
+    lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, LV_PART_MAIN);
+    return icon;
+}
+
+static lv_obj_t *create_icon_tile(lv_obj_t *parent, const lv_image_dsc_t *image,
+                                  lv_coord_t x, lv_coord_t y)
+{
+    lv_obj_t *tile = create_panel(parent, x, y, 76, 76,
+                                  TAB5_UI_COLOR_SURFACE_TINT,
+                                  TAB5_UI_COLOR_SURFACE_TINT, 22);
+    lv_obj_set_clickable(tile, false);
+    lv_obj_set_style_border_width(tile, 0, LV_PART_MAIN);
+    (void)create_icon(tile, image, 14, 14, TAB5_UI_COLOR_ACCENT);
+    return tile;
+}
+
+static void apply_page_background(lv_obj_t *view)
+{
+    lv_obj_set_style_bg_color(view, lv_color_hex(TAB5_UI_COLOR_BG_TOP),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_grad_color(view, lv_color_hex(TAB5_UI_COLOR_BG_BOTTOM),
+                                   LV_PART_MAIN);
+    lv_obj_set_style_bg_grad_dir(view, LV_GRAD_DIR_VER, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(view, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(view, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(view, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(view, 0, LV_PART_MAIN);
+}
+
 static void set_view_background(lv_obj_t *view, lv_coord_t width,
                                 lv_coord_t height)
 {
     lv_obj_set_pos(view, 0, 0);
     lv_obj_set_size(view, width, height);
     lv_obj_set_scrollable(view, false);
-    lv_obj_set_style_bg_color(view, lv_color_hex(0x0B1220), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(view, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(view, 0, LV_PART_MAIN);
-    lv_obj_set_style_radius(view, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(view, 0, LV_PART_MAIN);
+    apply_page_background(view);
 }
 
 static const char *battery_symbol_for_percent(int percent)
@@ -400,41 +501,61 @@ static const char *battery_symbol_for_percent(int percent)
     return LV_SYMBOL_BATTERY_EMPTY;
 }
 
+static void set_system_status_position(bool home)
+{
+    if (s_shell.system_status_panel == NULL) {
+        return;
+    }
+
+    const lv_coord_t width = lv_obj_get_width(s_shell.root);
+    lv_coord_t x = width - TAB5_UI_TOP_BAR_MARGIN -
+                   TAB5_UI_TOP_STATUS_WIDTH;
+    if (home) {
+        x -= TAB5_UI_HOME_SETTINGS_SIZE + TAB5_UI_HOME_SETTINGS_GAP;
+    }
+    lv_obj_set_x(s_shell.system_status_panel, x);
+}
+
 static void create_system_status_panel(lv_coord_t width)
 {
     const lv_coord_t x = width - TAB5_UI_TOP_BAR_MARGIN -
                           TAB5_UI_TOP_STATUS_WIDTH;
-    lv_obj_t *panel = create_panel(s_shell.root, x, 42,
-                                   TAB5_UI_TOP_STATUS_WIDTH, 52,
-                                   0x142236, 0x263A52, 26);
+    lv_obj_t *panel = lv_obj_create(s_shell.root);
+    lv_obj_set_pos(panel, x, 38);
+    lv_obj_set_size(panel, TAB5_UI_TOP_STATUS_WIDTH, 52);
+    lv_obj_set_scrollable(panel, false);
     lv_obj_set_clickable(panel, false);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(panel, 0, LV_PART_MAIN);
     s_shell.system_status_panel = panel;
 
     s_shell.system_wifi_label = create_label(
         panel, LV_SYMBOL_WIFI, &lv_font_montserrat_28,
-        lv_color_hex(0x71839A));
-    lv_obj_align(s_shell.system_wifi_label, LV_ALIGN_LEFT_MID, 14, 0);
+        lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
+    lv_obj_align(s_shell.system_wifi_label, LV_ALIGN_LEFT_MID, 34, 0);
 
     s_shell.system_wifi_off_label = create_label(
         panel, LV_SYMBOL_CLOSE, &lv_font_montserrat_14,
-        lv_color_hex(0xF87171));
-    lv_obj_set_pos(s_shell.system_wifi_off_label, 34, 6);
+        lv_color_hex(TAB5_UI_COLOR_DANGER));
+    lv_obj_set_pos(s_shell.system_wifi_off_label, 54, 6);
 
     s_shell.system_battery_label = create_label(
         panel, LV_SYMBOL_BATTERY_EMPTY " --", &lv_font_montserrat_28,
-        lv_color_hex(0xC1D0E0));
-    lv_obj_align(s_shell.system_battery_label, LV_ALIGN_LEFT_MID, 63, 0);
+        lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
+    lv_obj_align(s_shell.system_battery_label, LV_ALIGN_LEFT_MID, 84, 0);
 }
 
-static void show_module(lv_event_t *event)
+static void show_page(tab5_ui_page_t *page)
 {
-    tab5_ui_page_t *page = lv_event_get_user_data(event);
     if (page == NULL || page->shell == NULL) {
         return;
     }
 
     lv_obj_set_hidden(page->shell->home_view, true);
     lv_obj_set_hidden(page->view, false);
+    set_system_status_position(false);
     lv_obj_update_layout(page->view);
 
     if (page->shell->module_selected_cb != NULL) {
@@ -442,6 +563,11 @@ static void show_module(lv_event_t *event)
                                         true,
                                         page->shell->module_selected_user_data);
     }
+}
+
+static void show_module(lv_event_t *event)
+{
+    show_page(lv_event_get_user_data(event));
 }
 
 static void show_home(lv_event_t *event)
@@ -462,6 +588,7 @@ static void show_home(lv_event_t *event)
         lv_textarea_set_text(page->wifi_password_textarea, "");
     }
     lv_obj_set_hidden(page->shell->home_view, false);
+    set_system_status_position(true);
 
     if (page->shell->module_selected_cb != NULL) {
         page->shell->module_selected_cb(page->module_id, false,
@@ -469,59 +596,81 @@ static void show_home(lv_event_t *event)
     }
 }
 
-static void create_module_card(lv_obj_t *parent, lv_coord_t x,
-                               const tab5_ui_module_t *module,
-                               tab5_ui_page_t *page, size_t index)
+static tab5_ui_page_t *find_module_page(tab5_ui_module_id_t module)
 {
-    const lv_coord_t card_width = 224;
-    const lv_coord_t card_height = 286;
-    const lv_color_t accent = lv_color_hex(module->accent_hex);
-    const lv_color_t pressed = lv_color_hex(0x1A2B40);
-    lv_obj_t *card = create_panel(parent, x, 210, card_width, card_height,
-                                  0x121F32, 0x263A52, 22);
+    for (size_t i = 0; i < TAB5_UI_MODULE_COUNT; ++i) {
+        if (s_shell.pages[i].module_id == module) {
+            return &s_shell.pages[i];
+        }
+    }
+    return NULL;
+}
 
+static void show_settings_page(lv_event_t *event)
+{
+    (void)event;
+    tab5_ui_page_t *page = find_module_page(TAB5_UI_MODULE_SETTINGS);
+    if (page != NULL) {
+        show_page(page);
+    }
+}
+
+static lv_obj_t *create_home_card(lv_obj_t *parent, lv_coord_t x,
+                                  lv_coord_t y, lv_coord_t width,
+                                  lv_coord_t height, tab5_ui_page_t *page)
+{
+    lv_obj_t *card = create_card_panel(parent, x, y, width, height,
+                                       TAB5_UI_COLOR_SURFACE,
+                                       TAB5_UI_COLOR_BORDER,
+                                       TAB5_UI_CARD_RADIUS);
     lv_obj_set_clickable(card, true);
-    lv_obj_set_style_bg_color(card, pressed,
+    lv_obj_set_style_bg_color(card,
+                              lv_color_hex(TAB5_UI_COLOR_SURFACE_ALT),
                               LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(card, accent,
+    lv_obj_set_style_border_color(card,
+                                  lv_color_hex(TAB5_UI_COLOR_ACCENT),
                                   LV_PART_MAIN | LV_STATE_PRESSED);
     lv_obj_add_event_cb(card, show_module, LV_EVENT_CLICKED, page);
+    return card;
+}
 
-    lv_obj_t *badge = lv_obj_create(card);
-    lv_obj_set_pos(badge, 22, 22);
-    lv_obj_set_size(badge, 56, 56);
-    lv_obj_set_scrollable(badge, false);
-    lv_obj_set_style_bg_color(badge, accent, LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(badge, LV_OPA_20, LV_PART_MAIN);
-    lv_obj_set_style_border_color(badge, accent, LV_PART_MAIN);
-    lv_obj_set_style_border_width(badge, 1, LV_PART_MAIN);
-    lv_obj_set_style_radius(badge, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(badge, 0, LV_PART_MAIN);
+static lv_obj_t *create_home_title(lv_obj_t *card, const char *title,
+                                   lv_coord_t height)
+{
+    lv_obj_t *label = create_label(card, title, &tab5_ui_zh_28,
+                                   lv_color_hex(TAB5_UI_COLOR_TEXT));
+    lv_obj_set_pos(label, 36, height - 74);
+    return label;
+}
 
-    char number[3] = {(char)('0' + ((index + 1) / 10)),
-                      (char)('0' + ((index + 1) % 10)), '\0'};
-    lv_obj_t *number_label = create_label(badge, number, &tab5_ui_zh_28, accent);
-    lv_obj_center(number_label);
+static void create_home_equalizer(lv_obj_t *card, lv_coord_t card_width,
+                                  lv_coord_t card_height)
+{
+    static const lv_coord_t s_bar_heights[] = {42, 74, 102, 66, 88, 54, 36};
+    const lv_coord_t bar_width = 12;
+    const lv_coord_t bar_gap = 10;
+    const size_t bar_count = sizeof(s_bar_heights) / sizeof(s_bar_heights[0]);
+    const lv_coord_t total_width =
+        (lv_coord_t)(bar_count * (bar_width + bar_gap) - bar_gap);
+    const lv_coord_t start_x = card_width - 36 - total_width;
+    const lv_coord_t baseline = card_height - 50;
 
-    lv_obj_t *title = create_label(card, module->title, &tab5_ui_zh_28,
-                                   lv_color_hex(0xF1F5F9));
-    lv_obj_set_pos(title, 22, 112);
-
-    lv_obj_t *subtitle = create_label(card, module->subtitle, &tab5_ui_zh_28,
-                                      lv_color_hex(0x91A7BF));
-    lv_obj_set_pos(subtitle, 22, 160);
-
-    lv_obj_t *rule = lv_obj_create(card);
-    lv_obj_set_pos(rule, 22, 218);
-    lv_obj_set_size(rule, card_width - 44, 1);
-    lv_obj_set_style_bg_color(rule, lv_color_hex(0x293D53), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(rule, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(rule, 0, LV_PART_MAIN);
-
-    lv_obj_t *open_label = create_label(card, TAB5_UI_CARD_ACTION, &tab5_ui_zh_28,
-                                        lv_color_hex(0xC1D0E0));
-    lv_obj_set_pos(open_label, 22, 238);
+    for (size_t i = 0; i < bar_count; ++i) {
+        lv_obj_t *bar = lv_obj_create(card);
+        lv_obj_set_pos(bar, start_x + (lv_coord_t)i * (bar_width + bar_gap),
+                       baseline - s_bar_heights[i]);
+        lv_obj_set_size(bar, bar_width, s_bar_heights[i]);
+        lv_obj_set_scrollable(bar, false);
+        lv_obj_set_clickable(bar, false);
+        lv_obj_set_style_bg_color(bar,
+                                  lv_color_hex(TAB5_UI_COLOR_ACCENT_TINT3),
+                                  LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(bar, 0, LV_PART_MAIN);
+        lv_obj_set_style_radius(bar, 7, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(bar, 0, LV_PART_MAIN);
+        lv_obj_set_style_shadow_width(bar, 0, LV_PART_MAIN);
+    }
 }
 
 static void create_home_view(lv_coord_t width, lv_coord_t height)
@@ -530,73 +679,121 @@ static void create_home_view(lv_coord_t width, lv_coord_t height)
     set_view_background(home, width, height);
     s_shell.home_view = home;
 
-    lv_obj_t *heading = create_label(home, TAB5_UI_HOME_HEADING, &tab5_ui_zh_28,
-                                     lv_color_hex(0xF1F5F9));
-    lv_obj_set_pos(heading, 48, 34);
-
-    lv_obj_t *hint = create_label(home, TAB5_UI_HOME_HINT, &tab5_ui_zh_28,
-                                  lv_color_hex(0x91A7BF));
-    lv_obj_set_pos(hint, 48, 85);
-
-    const lv_coord_t status_x = width - TAB5_UI_TOP_BAR_MARGIN -
-        TAB5_UI_TOP_STATUS_WIDTH - TAB5_UI_TOP_STATUS_GAP -
-        TAB5_UI_TOUCH_STATUS_WIDTH;
-    lv_obj_t *status = create_panel(home, status_x, 42,
-                                    TAB5_UI_TOUCH_STATUS_WIDTH, 52,
-                                    0x142236, 0x263A52, 26);
-    s_shell.touch_status_dot = lv_obj_create(status);
-    lv_obj_set_pos(s_shell.touch_status_dot, 17, 16);
-    lv_obj_set_size(s_shell.touch_status_dot, 20, 20);
-    lv_obj_set_style_bg_color(s_shell.touch_status_dot, lv_color_hex(0x71839A),
-                              LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(s_shell.touch_status_dot, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(s_shell.touch_status_dot, 0, LV_PART_MAIN);
-    lv_obj_set_style_radius(s_shell.touch_status_dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-
-    s_shell.touch_status_label = create_label(status, TAB5_UI_TOUCH_STATUS,
-                                              &tab5_ui_zh_22,
-                                              lv_color_hex(0xC1D0E0));
-    lv_obj_set_pos(s_shell.touch_status_label, 48, 13);
-
-    lv_obj_t *divider = lv_obj_create(home);
-    lv_obj_set_pos(divider, 48, 144);
-    lv_obj_set_size(divider, width - 96, 1);
-    lv_obj_set_style_bg_color(divider, lv_color_hex(0x263A52), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(divider, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(divider, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(divider, 0, LV_PART_MAIN);
-
-    const lv_coord_t card_start_x = 48;
-    const lv_coord_t card_gap = 16;
     for (size_t i = 0; i < TAB5_UI_MODULE_COUNT; ++i) {
         tab5_ui_page_t *page = &s_shell.pages[i];
         page->shell = &s_shell;
         page->title = s_modules[i].title;
         page->accent_hex = s_modules[i].accent_hex;
         page->module_id = s_modules[i].id;
-        create_module_card(home, card_start_x + (224 + card_gap) * i,
-                           &s_modules[i], page, i);
     }
 
-    lv_obj_t *footer = create_label(home, TAB5_UI_HOME_FOOTER, &tab5_ui_zh_28,
-                                    lv_color_hex(0x71839A));
-    lv_obj_align(footer, LV_ALIGN_BOTTOM_MID, 0, -24);
+    lv_obj_t *brand = create_label(home, "TAB5", &tab5_ui_zh_28,
+                                   lv_color_hex(TAB5_UI_COLOR_TEXT));
+    lv_obj_set_style_text_letter_space(brand, 2, LV_PART_MAIN);
+    lv_obj_set_pos(brand, 48, 47);
+
+    const lv_coord_t top = 130;
+    const lv_coord_t bottom_margin = 40;
+    const lv_coord_t gap = 24;
+    const lv_coord_t content_height = height - top - bottom_margin;
+    const lv_coord_t left_width = 468;
+    const lv_coord_t right_x = TAB5_UI_TOP_BAR_MARGIN + left_width + gap;
+    const lv_coord_t right_width = width - TAB5_UI_TOP_BAR_MARGIN - right_x;
+    const lv_coord_t top_row_height = 258;
+    const lv_coord_t bottom_row_height =
+        content_height - top_row_height - gap;
+    const lv_coord_t music_width = 420;
+    const lv_coord_t pictures_width = right_width - music_width - gap;
+
+    tab5_ui_page_t *voice_page =
+        find_module_page(TAB5_UI_MODULE_VOICE_ASSISTANT);
+    tab5_ui_page_t *music_page = find_module_page(TAB5_UI_MODULE_MUSIC);
+    tab5_ui_page_t *pictures_page = find_module_page(TAB5_UI_MODULE_PICTURES);
+    tab5_ui_page_t *device_page =
+        find_module_page(TAB5_UI_MODULE_DEVICE_CONTROL);
+
+    /* Voice: the large feature card. */
+    lv_obj_t *voice = create_home_card(home, TAB5_UI_TOP_BAR_MARGIN, top,
+                                       left_width, content_height, voice_page);
+    lv_obj_t *voice_brand = create_label(voice, TAB5_UI_HOME_VOICE_BRAND,
+                                         &tab5_ui_zh_22,
+                                         lv_color_hex(TAB5_UI_COLOR_ACCENT));
+    lv_obj_set_pos(voice_brand, 40, 40);
+    const lv_coord_t orb_cx = left_width / 2;
+    const lv_coord_t orb_cy = 276;
+    (void)create_circle(voice, orb_cx, orb_cy, 128,
+                        TAB5_UI_COLOR_SURFACE_TINT);
+    (void)create_circle(voice, orb_cx, orb_cy, 104,
+                        TAB5_UI_COLOR_ACCENT_TINT);
+    (void)create_circle(voice, orb_cx, orb_cy, 80, TAB5_UI_COLOR_ACCENT);
+    (void)create_icon(voice, &tab5_ui_icon_mic, orb_cx - 32, orb_cy - 48,
+                      TAB5_UI_COLOR_SURFACE);
+    lv_obj_t *voice_title = create_label(voice, voice_page->title,
+                                          &tab5_ui_zh_28,
+                                          lv_color_hex(TAB5_UI_COLOR_TEXT));
+    lv_obj_set_pos(voice_title, 40, content_height - 74);
+
+    /* Music: the wider card in the top-right row. */
+    lv_obj_t *music = create_home_card(home, right_x, top, music_width,
+                                       top_row_height, music_page);
+    (void)create_icon_tile(music, &tab5_ui_icon_music, 36, 34);
+    create_home_equalizer(music, music_width, top_row_height);
+    (void)create_home_title(music, music_page->title, top_row_height);
+
+    /* Pictures: the narrow card beside Music. */
+    lv_obj_t *pictures = create_home_card(home, right_x + music_width + gap,
+                                          top, pictures_width, top_row_height,
+                                          pictures_page);
+    (void)create_icon_tile(pictures, &tab5_ui_icon_picture, 36, 34);
+    (void)create_home_title(pictures, pictures_page->title, top_row_height);
+
+    /* Device control: a wide banner under Music and Pictures. */
+    lv_obj_t *device = create_home_card(home, right_x,
+                                        top + top_row_height + gap,
+                                        right_width, bottom_row_height,
+                                        device_page);
+    (void)create_icon_tile(device, &tab5_ui_icon_robot, 36, 34);
+    (void)create_icon(device, &tab5_ui_icon_robot_large,
+                      right_width - 112 - 64, bottom_row_height / 2 - 2 - 64,
+                      TAB5_UI_COLOR_DECOR);
+    (void)create_home_title(device, device_page->title, bottom_row_height);
+
+    /* Settings is a compact button in the top bar, not a full card. */
+    lv_obj_t *settings = create_card_panel(
+        home, width - TAB5_UI_TOP_BAR_MARGIN - TAB5_UI_HOME_SETTINGS_SIZE,
+        38, TAB5_UI_HOME_SETTINGS_SIZE, TAB5_UI_HOME_SETTINGS_SIZE,
+        TAB5_UI_COLOR_SURFACE, TAB5_UI_COLOR_BORDER, TAB5_UI_SMALL_RADIUS);
+    lv_obj_set_clickable(settings, true);
+    lv_obj_set_style_bg_color(settings,
+                              lv_color_hex(TAB5_UI_COLOR_SURFACE_ALT),
+                              LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(settings,
+                                  lv_color_hex(TAB5_UI_COLOR_ACCENT),
+                                  LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_add_event_cb(settings, show_settings_page, LV_EVENT_CLICKED, NULL);
+    (void)create_icon(settings, &tab5_ui_icon_gear, 10, 10,
+                      TAB5_UI_COLOR_ACCENT);
 }
 
 static void create_back_button(lv_obj_t *parent, tab5_ui_page_t *page)
 {
-    lv_obj_t *button = create_panel(parent, 48, 38, 194, 58,
-                                    0x142236, 0x263A52, 16);
+    lv_obj_t *button = create_card_panel(parent, 48, 36, 56, 56,
+                                         TAB5_UI_COLOR_SURFACE,
+                                         TAB5_UI_COLOR_BORDER,
+                                         TAB5_UI_SMALL_RADIUS);
     lv_obj_set_clickable(button, true);
-    lv_obj_set_style_bg_color(button, lv_color_hex(0x1A2B40),
+    lv_obj_set_style_bg_color(button,
+                              lv_color_hex(TAB5_UI_COLOR_SURFACE_ALT),
                               LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(button, lv_color_hex(page->accent_hex),
+    lv_obj_set_style_border_color(button,
+                                  lv_color_hex(TAB5_UI_COLOR_ACCENT),
                                   LV_PART_MAIN | LV_STATE_PRESSED);
     lv_obj_add_event_cb(button, show_home, LV_EVENT_CLICKED, page);
 
-    lv_obj_t *label = create_label(button, TAB5_UI_BACK_LABEL, &tab5_ui_zh_28,
-                                   lv_color_hex(0xE2E8F0));
-    lv_obj_center(label);
+    lv_obj_t *arrow = create_label(button, LV_SYMBOL_LEFT,
+                                   &lv_font_montserrat_28,
+                                   lv_color_hex(TAB5_UI_COLOR_ACCENT));
+    lv_obj_center(arrow);
 }
 
 static void dispatch_media_action(lv_event_t *event)
@@ -680,12 +877,26 @@ static lv_obj_t *create_voice_action_button(
     lv_obj_t *parent, lv_coord_t x, lv_coord_t y, const char *text,
     tab5_ui_page_t *page, size_t index, tab5_ui_voice_action_t action)
 {
+    const bool primary = action == TAB5_UI_VOICE_ACTION_START_LISTENING;
+    const bool danger = action == TAB5_UI_VOICE_ACTION_STOP_LISTENING;
+    const uint32_t background_hex =
+        primary ? TAB5_UI_COLOR_ACCENT : TAB5_UI_COLOR_SURFACE;
+    const uint32_t border_hex = primary ? TAB5_UI_COLOR_ACCENT
+        : (danger ? TAB5_UI_COLOR_DANGER_BORDER : TAB5_UI_COLOR_BORDER_STRONG);
+    const uint32_t text_hex = primary ? TAB5_UI_COLOR_SURFACE
+        : (danger ? TAB5_UI_COLOR_DANGER : TAB5_UI_COLOR_TEXT);
     lv_obj_t *button = create_panel(parent, x, y, 224, 64,
-                                    0x1A2B40, 0x314962, 16);
+                                    background_hex, border_hex, 16);
     lv_obj_set_clickable(button, true);
-    lv_obj_set_style_bg_color(button, lv_color_hex(0x263A52),
+    lv_obj_set_style_bg_color(button,
+                              lv_color_hex(primary
+                                               ? TAB5_UI_COLOR_ACCENT_PRESSED
+                                               : TAB5_UI_COLOR_PRESSED),
                               LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(button, lv_color_hex(page->accent_hex),
+    lv_obj_set_style_border_color(button,
+                                  lv_color_hex(danger
+                                                   ? TAB5_UI_COLOR_DANGER
+                                                   : TAB5_UI_COLOR_ACCENT),
                                   LV_PART_MAIN | LV_STATE_PRESSED);
 
     tab5_ui_voice_action_context_t *context =
@@ -696,7 +907,7 @@ static lv_obj_t *create_voice_action_button(
                         context);
 
     lv_obj_t *label = create_label(button, text, &tab5_ui_zh_28,
-                                   lv_color_hex(0xE2E8F0));
+                                   lv_color_hex(text_hex));
     lv_obj_center(label);
     return button;
 }
@@ -716,7 +927,7 @@ static void create_voice_page_content(tab5_ui_page_t *page, lv_obj_t *parent,
     const char *stop_text = "STOP AND SEND";
 #endif
     page->status_label = create_label(parent, waiting_text, &tab5_ui_zh_28,
-                                      lv_color_hex(0xE2E8F0));
+                                      lv_color_hex(TAB5_UI_COLOR_TEXT));
     lv_obj_set_width(page->status_label, width - 120);
     lv_label_set_long_mode(page->status_label, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_align(page->status_label, LV_TEXT_ALIGN_CENTER,
@@ -764,14 +975,16 @@ static lv_obj_t *create_robot_button(
     lv_obj_t *parent, lv_coord_t x, lv_coord_t y, lv_coord_t width,
     lv_coord_t height, const char *text, tab5_ui_page_t *page,
     size_t slot, tab5_ui_robot_action_t action, int action_id,
-    uint32_t background_hex, uint32_t border_hex)
+    uint32_t background_hex, uint32_t border_hex, uint32_t text_hex)
 {
     lv_obj_t *button = create_panel(parent, x, y, width, height,
                                     background_hex, border_hex, 16);
     lv_obj_set_clickable(button, true);
-    lv_obj_set_style_bg_color(button, lv_color_hex(0x263A52),
+    lv_obj_set_style_bg_color(button,
+                              lv_color_hex(TAB5_UI_COLOR_PRESSED),
                               LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(button, lv_color_hex(page->accent_hex),
+    lv_obj_set_style_border_color(button,
+                                  lv_color_hex(TAB5_UI_COLOR_ACCENT),
                                   LV_PART_MAIN | LV_STATE_PRESSED);
 
     tab5_ui_robot_action_context_t *context =
@@ -783,7 +996,7 @@ static lv_obj_t *create_robot_button(
                         context);
 
     lv_obj_t *label = create_label(button, text, &tab5_ui_zh_28,
-                                   lv_color_hex(0xE2E8F0));
+                                   lv_color_hex(text_hex));
     lv_obj_center(label);
     return button;
 }
@@ -817,14 +1030,16 @@ static void create_device_control_content(tab5_ui_page_t *page,
     const lv_coord_t probe_width = 188;
     const lv_coord_t probe_x = width - 24 - probe_width;
     page->status_label = create_label(parent, initial_status, &tab5_ui_zh_28,
-                                      lv_color_hex(0xC1D0E0));
+                                      lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
     lv_obj_set_pos(page->status_label, 24, 20);
     lv_obj_set_width(page->status_label, probe_x - 24 - 16);
     lv_label_set_long_mode(page->status_label, LV_LABEL_LONG_MODE_DOTS);
 
     (void)create_robot_button(parent, probe_x, 12, probe_width, 44,
                               probe_text, page, 0, TAB5_UI_ROBOT_ACTION_PROBE,
-                              -1, 0x1A2B40, 0x314962);
+                              -1, TAB5_UI_COLOR_SURFACE,
+                              TAB5_UI_COLOR_BORDER_STRONG,
+                              TAB5_UI_COLOR_TEXT);
 
     const lv_coord_t dpad_cell_width = 128;
     const lv_coord_t dpad_cell_height = 96;
@@ -838,33 +1053,41 @@ static void create_device_control_content(tab5_ui_page_t *page,
     (void)create_robot_button(parent, dpad_x + dpad_step_x, dpad_y,
                               dpad_cell_width, dpad_cell_height, forward_text,
                               page, 1, TAB5_UI_ROBOT_ACTION_SEND, 21,
-                              0x1A2B40, 0x314962);
+                              TAB5_UI_COLOR_SURFACE_ALT,
+                              TAB5_UI_COLOR_BORDER, TAB5_UI_COLOR_TEXT);
     (void)create_robot_button(parent, dpad_x, dpad_y + dpad_step_y,
                               dpad_cell_width, dpad_cell_height, left_text,
                               page, 2, TAB5_UI_ROBOT_ACTION_SEND, 34,
-                              0x1A2B40, 0x314962);
+                              TAB5_UI_COLOR_SURFACE_ALT,
+                              TAB5_UI_COLOR_BORDER, TAB5_UI_COLOR_TEXT);
     (void)create_robot_button(parent, dpad_x + dpad_step_x * 2,
                               dpad_y + dpad_step_y, dpad_cell_width,
                               dpad_cell_height, right_text, page, 3,
-                              TAB5_UI_ROBOT_ACTION_SEND, 35, 0x1A2B40,
-                              0x314962);
+                              TAB5_UI_ROBOT_ACTION_SEND, 35,
+                              TAB5_UI_COLOR_SURFACE_ALT,
+                              TAB5_UI_COLOR_BORDER, TAB5_UI_COLOR_TEXT);
     (void)create_robot_button(parent, dpad_x + dpad_step_x,
                               dpad_y + dpad_step_y * 2, dpad_cell_width,
                               dpad_cell_height, back_text, page, 4,
-                              TAB5_UI_ROBOT_ACTION_SEND, 22, 0x1A2B40,
-                              0x314962);
+                              TAB5_UI_ROBOT_ACTION_SEND, 22,
+                              TAB5_UI_COLOR_SURFACE_ALT,
+                              TAB5_UI_COLOR_BORDER, TAB5_UI_COLOR_TEXT);
 
     lv_obj_t *center = create_panel(parent, dpad_x + dpad_step_x,
                                     dpad_y + dpad_step_y, dpad_cell_width,
-                                    dpad_cell_height, 0x101B2B, 0x263A52, 16);
+                                    dpad_cell_height,
+                                    TAB5_UI_COLOR_SURFACE_TINT,
+                                    TAB5_UI_COLOR_SURFACE_TINT, 16);
     lv_obj_t *center_label = create_label(center, move_text, &tab5_ui_zh_28,
-                                          lv_color_hex(0x71839A));
+                                          lv_color_hex(TAB5_UI_COLOR_TEXT_MUTED));
     lv_obj_center(center_label);
 
     const lv_coord_t stop_y = dpad_y + dpad_step_y * 3;
     (void)create_robot_button(parent, dpad_x, stop_y, dpad_width, 44,
                               stop_text, page, 5, TAB5_UI_ROBOT_ACTION_SEND,
-                              19, 0x3A1E24, 0x7A2E3A);
+                              19, TAB5_UI_COLOR_DANGER_BG,
+                              TAB5_UI_COLOR_DANGER_BORDER,
+                              TAB5_UI_COLOR_DANGER);
 
     const lv_coord_t action_x0 = dpad_x + dpad_width + 20;
     const lv_coord_t action_y0 = 64;
@@ -884,7 +1107,9 @@ static void create_device_control_content(tab5_ui_page_t *page,
                                   s_robot_action_presets[i].label, page, 6 + i,
                                   TAB5_UI_ROBOT_ACTION_SEND,
                                   s_robot_action_presets[i].action_id,
-                                  0x1A2B40, 0x314962);
+                                  TAB5_UI_COLOR_SURFACE_ALT,
+                                  TAB5_UI_COLOR_BORDER,
+                                  TAB5_UI_COLOR_TEXT);
     }
 
     ESP_LOGI(TAG,
@@ -900,14 +1125,22 @@ static lv_obj_t *create_media_button(lv_obj_t *parent, lv_coord_t x,
                                      const char *text,
                                      tab5_ui_page_t *page,
                                      size_t context_index,
-                                     tab5_ui_media_action_t action)
+                                     tab5_ui_media_action_t action,
+                                     const lv_font_t *font)
 {
+    const bool primary = action == TAB5_UI_MEDIA_ACTION_REFRESH;
     lv_obj_t *button = create_panel(parent, x, y, width, 48,
-                                    0x1A2B40, 0x314962, 14);
+                                    primary ? TAB5_UI_COLOR_ACCENT
+                                            : TAB5_UI_COLOR_SURFACE_ALT,
+                                    primary ? TAB5_UI_COLOR_ACCENT
+                                            : TAB5_UI_COLOR_BORDER, 14);
     lv_obj_set_clickable(button, true);
-    lv_obj_set_style_bg_color(button, lv_color_hex(0x263A52),
+    lv_obj_set_style_bg_color(button,
+                              lv_color_hex(primary
+                                               ? TAB5_UI_COLOR_ACCENT_PRESSED
+                                               : TAB5_UI_COLOR_PRESSED),
                               LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(button, lv_color_hex(page->accent_hex),
+    lv_obj_set_style_border_color(button, lv_color_hex(TAB5_UI_COLOR_ACCENT),
                                   LV_PART_MAIN | LV_STATE_PRESSED);
 
     tab5_ui_media_event_context_t *context =
@@ -918,8 +1151,11 @@ static lv_obj_t *create_media_button(lv_obj_t *parent, lv_coord_t x,
     lv_obj_add_event_cb(button, dispatch_media_action, LV_EVENT_CLICKED,
                         context);
 
-    lv_obj_t *label = create_label(button, text, &tab5_ui_zh_28,
-                                   lv_color_hex(0xE2E8F0));
+    lv_obj_t *label = create_label(button, text,
+                                   font != NULL ? font : &tab5_ui_zh_28,
+                                   lv_color_hex(primary
+                                                    ? TAB5_UI_COLOR_SURFACE
+                                                    : TAB5_UI_COLOR_TEXT));
     lv_obj_center(label);
     return button;
 }
@@ -1244,12 +1480,24 @@ static lv_obj_t *create_wifi_button(lv_obj_t *parent, lv_coord_t x,
                                     tab5_ui_page_t *page, size_t slot,
                                     tab5_ui_wifi_action_t action)
 {
-    lv_obj_t *button = create_panel(parent, x, y, width, height,
-                                    0x1A2B40, 0x314962, 12);
+    const bool primary = action == TAB5_UI_WIFI_ACTION_CONNECT;
+    const bool quiet = action == TAB5_UI_WIFI_ACTION_CLEAR_SAVED ||
+                       action == TAB5_UI_WIFI_ACTION_DIAGNOSTICS;
+    lv_obj_t *button = create_panel(
+        parent, x, y, width, height,
+        primary ? TAB5_UI_COLOR_ACCENT
+                : (quiet ? TAB5_UI_COLOR_SURFACE
+                         : TAB5_UI_COLOR_SURFACE_ALT),
+        primary ? TAB5_UI_COLOR_ACCENT
+                : (quiet ? TAB5_UI_COLOR_BORDER : TAB5_UI_COLOR_BORDER_STRONG),
+        TAB5_UI_CONTROL_RADIUS);
     lv_obj_set_clickable(button, true);
-    lv_obj_set_style_bg_color(button, lv_color_hex(0x263A52),
+    lv_obj_set_style_bg_color(button,
+                              lv_color_hex(primary
+                                               ? TAB5_UI_COLOR_ACCENT_PRESSED
+                                               : TAB5_UI_COLOR_PRESSED),
                               LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_border_color(button, lv_color_hex(page->accent_hex),
+    lv_obj_set_style_border_color(button, lv_color_hex(TAB5_UI_COLOR_ACCENT),
                                   LV_PART_MAIN | LV_STATE_PRESSED);
 
     tab5_ui_wifi_action_context_t *context =
@@ -1263,23 +1511,32 @@ static lv_obj_t *create_wifi_button(lv_obj_t *parent, lv_coord_t x,
                         context);
 
     lv_obj_t *label = create_label(button, text, &tab5_ui_zh_28,
-                                   lv_color_hex(0xE2E8F0));
+                                   lv_color_hex(primary
+                                                    ? TAB5_UI_COLOR_SURFACE
+                                                    : (quiet
+                                                           ? TAB5_UI_COLOR_TEXT_SECONDARY
+                                                           : TAB5_UI_COLOR_TEXT)));
     lv_obj_center(label);
     return button;
 }
 
 static void style_wifi_textarea(lv_obj_t *textarea)
 {
-    lv_obj_set_style_bg_color(textarea, lv_color_hex(0x0C1523), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(textarea, lv_color_hex(TAB5_UI_COLOR_SURFACE),
+                              LV_PART_MAIN);
     lv_obj_set_style_bg_opa(textarea, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_color(textarea, lv_color_hex(0x314962),
+    lv_obj_set_style_border_color(textarea,
+                                  lv_color_hex(TAB5_UI_COLOR_BORDER_STRONG),
                                   LV_PART_MAIN);
     lv_obj_set_style_border_width(textarea, 1, LV_PART_MAIN);
-    lv_obj_set_style_border_color(textarea, lv_color_hex(0x38BDF8),
+    lv_obj_set_style_border_color(textarea, lv_color_hex(TAB5_UI_COLOR_ACCENT),
                                   LV_PART_MAIN | LV_STATE_FOCUSED);
     lv_obj_set_style_text_font(textarea, &tab5_ui_zh_22, LV_PART_MAIN);
-    lv_obj_set_style_text_color(textarea, lv_color_hex(0xE2E8F0),
+    lv_obj_set_style_text_color(textarea, lv_color_hex(TAB5_UI_COLOR_TEXT),
                                 LV_PART_MAIN);
+    lv_obj_set_style_text_color(textarea,
+                                lv_color_hex(TAB5_UI_COLOR_TEXT_MUTED),
+                                LV_PART_TEXTAREA_PLACEHOLDER);
 }
 
 static void create_wifi_ap_row(tab5_ui_page_t *page, size_t index)
@@ -1289,10 +1546,11 @@ static void create_wifi_ap_row(tab5_ui_page_t *page, size_t index)
     const lv_coord_t row_width = lv_obj_get_width(page->wifi_ap_list) - 16;
     lv_obj_t *row = create_panel(page->wifi_ap_list, 0,
                                  (lv_coord_t)(index * (row_height + row_gap)),
-                                 row_width, row_height, 0x16263A,
-                                 0x2B4058, 10);
+                                 row_width, row_height,
+                                 TAB5_UI_COLOR_SURFACE,
+                                 TAB5_UI_COLOR_BORDER, 10);
     lv_obj_set_clickable(row, true);
-    lv_obj_set_style_bg_color(row, lv_color_hex(0x213650),
+    lv_obj_set_style_bg_color(row, lv_color_hex(TAB5_UI_COLOR_PRESSED),
                               LV_PART_MAIN | LV_STATE_PRESSED);
 
     tab5_ui_wifi_ap_context_t *context = &page->wifi_ap_contexts[index];
@@ -1304,11 +1562,9 @@ static void create_wifi_ap_row(tab5_ui_page_t *page, size_t index)
     char row_text[96];
     const tab5_ui_wifi_access_point_t *access_point =
         &page->wifi_access_points[index];
-    (void)snprintf(row_text, sizeof(row_text), "%s   %d dBm  %s",
-                   access_point->ssid, access_point->rssi,
-                   access_point->secured ? "LOCK" : "OPEN");
+    (void)snprintf(row_text, sizeof(row_text), "%s", access_point->ssid);
     lv_obj_t *label = create_label(row, "", &tab5_ui_zh_28,
-                                   lv_color_hex(0xE2E8F0));
+                                   lv_color_hex(TAB5_UI_COLOR_TEXT));
     lv_obj_set_pos(label, 12, 6);
     lv_obj_set_width(label, row_width - 24);
     lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_DOTS);
@@ -1340,6 +1596,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     const char *clear_text = "清除已保存";
     const char *diagnostics_text = "音频 / SD 诊断";
     const char *brightness_text = "亮度";
+    const char *initial_upload_text = "上传: 连接 Wi-Fi 后可用";
 #else
     const char *initial_status = "WI-FI NOT STARTED";
     const char *scan_text = "SCAN";
@@ -1353,10 +1610,11 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     const char *clear_text = "CLEAR SAVED";
     const char *diagnostics_text = "AUDIO / SD TEST";
     const char *brightness_text = "BRIGHTNESS";
+    const char *initial_upload_text = "UPLOAD: CONNECT WI-FI";
 #endif
 
     page->status_label = create_label(body, initial_status, &tab5_ui_zh_28,
-                                      lv_color_hex(0xC1D0E0));
+                                      lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
     lv_obj_set_pos(page->status_label, 550, 16);
     lv_obj_set_width(page->status_label, body_width - 575);
     lv_label_set_long_mode(page->status_label, LV_LABEL_LONG_MODE_DOTS);
@@ -1364,17 +1622,18 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     create_wifi_button(body, 24, 16, 142, 44, scan_text, page, 0,
                        TAB5_UI_WIFI_ACTION_SCAN);
     lv_obj_t *nearby_label = create_label(body, nearby_text, &tab5_ui_zh_28,
-                                          lv_color_hex(0xC1D0E0));
+                                          lv_color_hex(TAB5_UI_COLOR_TEXT));
     lv_obj_set_pos(nearby_label, 184, 25);
 
     page->wifi_ap_list = create_panel(body, 24, 72, 500, 240,
-                                      0x101B2B, 0x263A52, 14);
+                                      TAB5_UI_COLOR_SURFACE_ALT,
+                                      TAB5_UI_COLOR_BORDER, 14);
     lv_obj_set_scrollable(page->wifi_ap_list, true);
     lv_obj_set_style_pad_all(page->wifi_ap_list, 8, LV_PART_MAIN);
     lv_obj_set_style_pad_row(page->wifi_ap_list, 5, LV_PART_MAIN);
 
     lv_obj_t *ssid_label = create_label(body, ssid_text, &tab5_ui_zh_22,
-                                         lv_color_hex(0x91A7BF));
+                                         lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
     lv_obj_set_pos(ssid_label, 550, 66);
     page->wifi_ssid_textarea = lv_textarea_create(body);
     style_wifi_textarea(page->wifi_ssid_textarea);
@@ -1389,7 +1648,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
 
     lv_obj_t *password_label = create_label(body, password_text,
                                             &tab5_ui_zh_22,
-                                            lv_color_hex(0x91A7BF));
+                                            lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
     lv_obj_set_pos(password_label, 550, 148);
     page->wifi_password_textarea = lv_textarea_create(body);
     style_wifi_textarea(page->wifi_password_textarea);
@@ -1412,7 +1671,8 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     lv_obj_set_style_text_font(page->wifi_remember_checkbox, &tab5_ui_zh_28,
                                LV_PART_MAIN);
     lv_obj_set_style_text_color(page->wifi_remember_checkbox,
-                                lv_color_hex(0xC1D0E0), LV_PART_MAIN);
+                                lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY),
+                                LV_PART_MAIN);
 
     create_wifi_button(body, 550, 280, 184, 48, connect_text, page, 1,
                        TAB5_UI_WIFI_ACTION_CONNECT);
@@ -1428,7 +1688,7 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     const lv_coord_t brightness_y = 332;
     lv_obj_t *brightness_title = create_label(body, brightness_text,
                                                &tab5_ui_zh_28,
-                                               lv_color_hex(0x91A7BF));
+                                               lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
     lv_obj_set_pos(brightness_title, 24, brightness_y);
 #if CONFIG_TAB5_HMI_LANG_ZH_CN
     const lv_coord_t brightness_slider_x = 92;
@@ -1446,12 +1706,17 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     lv_slider_set_value(page->brightness_slider,
                         tab5_device_control_get_brightness(), LV_ANIM_OFF);
     lv_obj_set_style_bg_color(page->brightness_slider,
-                              lv_color_hex(0x314962), LV_PART_MAIN);
+                              lv_color_hex(TAB5_UI_COLOR_BORDER_STRONG),
+                              LV_PART_MAIN);
     lv_obj_set_style_bg_color(page->brightness_slider,
-                              lv_color_hex(page->accent_hex),
+                              lv_color_hex(TAB5_UI_COLOR_ACCENT),
                               LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(page->brightness_slider,
+                              lv_color_hex(TAB5_UI_COLOR_ACCENT), LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(page->brightness_slider, LV_OPA_COVER,
+                            LV_PART_KNOB);
     page->brightness_label = create_label(body, "", &tab5_ui_zh_28,
-                                          lv_color_hex(0x91A7BF));
+                                          lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
     lv_obj_set_pos(page->brightness_label, 430, brightness_y);
     char initial_brightness[16];
     (void)snprintf(initial_brightness, sizeof(initial_brightness), "%d%%",
@@ -1461,6 +1726,13 @@ static void create_wifi_settings_content(tab5_ui_page_t *page,
     lv_obj_add_event_cb(page->brightness_slider,
                         dispatch_brightness_changed,
                         LV_EVENT_VALUE_CHANGED, page);
+
+    page->upload_label = create_label(body, initial_upload_text,
+                                      &tab5_ui_zh_28,
+                                      lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
+    lv_obj_set_pos(page->upload_label, 24, 392);
+    lv_obj_set_width(page->upload_label, body_width - 48);
+    lv_label_set_long_mode(page->upload_label, LV_LABEL_LONG_MODE_DOTS);
 
     page->wifi_keyboard = lv_keyboard_create(page->view);
     lv_keyboard_set_mode(page->wifi_keyboard, LV_KEYBOARD_MODE_TEXT_LOWER);
@@ -1490,7 +1762,8 @@ static void create_media_list(tab5_ui_page_t *page, lv_obj_t *parent,
                                lv_coord_t width, lv_coord_t height)
 {
     page->media_list = create_panel(parent, x, y, width, height,
-                                    0x101B2B, 0x263A52, 14);
+                                    TAB5_UI_COLOR_SURFACE_ALT,
+                                    TAB5_UI_COLOR_BORDER, 14);
     page->media_list_width = width;
     page->media_list_height = height;
     lv_obj_set_scrollable(page->media_list, true);
@@ -1507,15 +1780,16 @@ static void create_media_item_row(tab5_ui_page_t *page, size_t slot,
     const lv_coord_t action_width = 124;
     lv_obj_t *row = create_panel(page->media_list, 0,
                                  (lv_coord_t)(slot * (row_height + row_gap)),
-                                 row_width, row_height, 0x16263A,
-                                 0x2B4058, 10);
+                                 row_width, row_height,
+                                 TAB5_UI_COLOR_SURFACE,
+                                 TAB5_UI_COLOR_BORDER, 12);
 
     tab5_ui_media_item_context_t *context = &page->item_contexts[slot];
     context->page = page;
     context->token = item->token;
 
     lv_obj_t *label = create_label(row, "", &tab5_ui_zh_28,
-                                   lv_color_hex(0xE2E8F0));
+                                   lv_color_hex(TAB5_UI_COLOR_TEXT));
     lv_obj_set_width(label, row_width - action_width - 28);
     lv_obj_align(label, LV_ALIGN_LEFT_MID, 12, 0);
     lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_DOTS);
@@ -1532,21 +1806,19 @@ static void create_media_item_row(tab5_ui_page_t *page, size_t slot,
 #endif
     lv_obj_t *action_button = create_panel(
         row, row_width - action_width - 8, 6, action_width, 46,
-        page->accent_hex, 0xE2E8F0, 10);
-    lv_obj_set_style_border_width(action_button, 2, LV_PART_MAIN);
+        TAB5_UI_COLOR_ACCENT_TINT, TAB5_UI_COLOR_ACCENT_TINT, 10);
     lv_obj_set_clickable(action_button, true);
-    lv_obj_set_style_bg_color(action_button, lv_color_hex(0x263A52),
+    lv_obj_set_style_bg_color(action_button,
+                              lv_color_hex(TAB5_UI_COLOR_ACCENT_TINT3),
                               LV_PART_MAIN | LV_STATE_PRESSED);
     lv_obj_set_style_border_color(action_button,
-                                  lv_color_hex(0xE2E8F0),
+                                  lv_color_hex(TAB5_UI_COLOR_ACCENT),
                                   LV_PART_MAIN | LV_STATE_PRESSED);
     lv_obj_add_event_cb(action_button, dispatch_media_item, LV_EVENT_CLICKED,
                         context);
     lv_obj_t *action_label = create_label(action_button, action_text,
                                           &tab5_ui_zh_28,
-                                          lv_color_hex(0x0B1220));
-    lv_obj_set_style_text_color(action_label, lv_color_hex(0xE2E8F0),
-                                LV_PART_MAIN | LV_STATE_PRESSED);
+                                          lv_color_hex(TAB5_UI_COLOR_ACCENT));
     lv_obj_center(action_label);
 
     ESP_LOGI(TAG,
@@ -1564,15 +1836,25 @@ static void create_media_page_content(tab5_ui_page_t *page, lv_obj_t *body,
 {
     const bool pictures = page->module_id == TAB5_UI_MODULE_PICTURES;
 
-    page->status_label = create_label(body, "SD CARD NOT READY",
+    page->status_label = create_label(body, TAB5_UI_MEDIA_NOT_READY,
                                       &tab5_ui_zh_28,
-                                      lv_color_hex(0xC1D0E0));
+                                      lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
     lv_obj_set_pos(page->status_label, 24, 18);
     lv_obj_set_width(page->status_label, body_width - 48);
     lv_label_set_long_mode(page->status_label, LV_LABEL_LONG_MODE_DOTS);
 
-    create_media_button(body, 24, 78, 144, "SCAN", page, 0,
-                        TAB5_UI_MEDIA_ACTION_REFRESH);
+    create_media_button(body, 24, 78, 144, TAB5_UI_MEDIA_SCAN, page, 0,
+                        TAB5_UI_MEDIA_ACTION_REFRESH, &tab5_ui_zh_28);
+
+    const lv_coord_t nav_x = pictures ? 184 : 344;
+    page->media_prev_button = create_media_button(
+        body, nav_x, 78, 64, LV_SYMBOL_LEFT, page, 2,
+        TAB5_UI_MEDIA_ACTION_PAGE_PREV, &lv_font_montserrat_28);
+    page->media_next_button = create_media_button(
+        body, nav_x + 72, 78, 64, LV_SYMBOL_RIGHT, page, 3,
+        TAB5_UI_MEDIA_ACTION_PAGE_NEXT, &lv_font_montserrat_28);
+    lv_obj_set_hidden(page->media_prev_button, true);
+    lv_obj_set_hidden(page->media_next_button, true);
 
     if (pictures) {
         create_media_list(page, body, 24, 144, 310, body_height - 168);
@@ -1580,7 +1862,8 @@ static void create_media_page_content(tab5_ui_page_t *page, lv_obj_t *body,
         const lv_coord_t preview_height = body_height - 102;
         lv_obj_t *preview = create_panel(body, 354, 78,
                                          preview_width, preview_height,
-                                         0x0C1523, 0x263A52, 14);
+                                         TAB5_UI_COLOR_PREVIEW_BG,
+                                         TAB5_UI_COLOR_PREVIEW_BORDER, 14);
         page->picture_image = lv_image_create(preview);
         lv_obj_add_event_cb(page->picture_image, trace_picture_draw,
                             LV_EVENT_DRAW_MAIN_BEGIN, page);
@@ -1597,8 +1880,8 @@ static void create_media_page_content(tab5_ui_page_t *page, lv_obj_t *body,
                  (int)preview_width, (int)preview_height,
                  (int)(preview_width - 24), (int)(preview_height - 24));
     } else {
-        create_media_button(body, 184, 78, 144, "STOP", page, 1,
-                            TAB5_UI_MEDIA_ACTION_STOP);
+        create_media_button(body, 184, 78, 144, TAB5_UI_MEDIA_STOP, page, 1,
+                            TAB5_UI_MEDIA_ACTION_STOP, &tab5_ui_zh_28);
         create_media_list(page, body, 24, 144,
                           body_width - 48, body_height - 168);
     }
@@ -1665,80 +1948,46 @@ static void create_module_page(tab5_ui_page_t *page, lv_coord_t width,
 
     create_back_button(view, page);
 
-    lv_obj_t *accent_bar = lv_obj_create(view);
-    lv_obj_set_pos(accent_bar, 48, 143);
-    lv_obj_set_size(accent_bar, 6, 48);
-    lv_obj_set_style_bg_color(accent_bar, lv_color_hex(page->accent_hex), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(accent_bar, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(accent_bar, 0, LV_PART_MAIN);
-    lv_obj_set_style_radius(accent_bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-
     lv_obj_t *title = create_label(view, page->title, &tab5_ui_zh_28,
-                                   lv_color_hex(0xF1F5F9));
-    lv_obj_set_pos(title, 70, 143);
+                                   lv_color_hex(TAB5_UI_COLOR_TEXT));
+    lv_obj_set_pos(title, 120, 47);
 
-    lv_obj_t *placeholder = create_panel(view, 48, 236, width - 96,
-                                         height - 300, 0x121F32, 0x263A52, 24);
+    const lv_coord_t body_width = width - 96;
+    const lv_coord_t body_height = height - 144;
+    lv_obj_t *body = create_card_panel(view, 48, 112, body_width, body_height,
+                                       TAB5_UI_COLOR_SURFACE,
+                                       TAB5_UI_COLOR_BORDER,
+                                       TAB5_UI_CARD_RADIUS);
 
     if (page->module_id == TAB5_UI_MODULE_MUSIC ||
         page->module_id == TAB5_UI_MODULE_PICTURES) {
-        create_media_page_content(page, placeholder,
-                                  width - 96, height - 300);
+        create_media_page_content(page, body, body_width, body_height);
         return;
     }
 
     if (page->module_id == TAB5_UI_MODULE_SETTINGS) {
-        create_wifi_settings_content(page, placeholder, width, height);
+        create_wifi_settings_content(page, body, width, height);
         return;
     }
 
     if (page->module_id == TAB5_UI_MODULE_VOICE_ASSISTANT) {
-        create_voice_page_content(page, placeholder, width - 96,
-                                  height - 300);
+        create_voice_page_content(page, body, body_width, body_height);
         return;
     }
 
     if (page->module_id == TAB5_UI_MODULE_DEVICE_CONTROL) {
-        create_device_control_content(page, placeholder, width - 96,
-                                      height - 300);
+        create_device_control_content(page, body, body_width, body_height);
         return;
     }
 
-    lv_obj_t *marker = lv_obj_create(placeholder);
-    lv_obj_set_size(marker, 72, 6);
-    lv_obj_align(marker, LV_ALIGN_CENTER, 0, -74);
-    lv_obj_set_style_bg_color(marker, lv_color_hex(page->accent_hex), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(marker, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(marker, 0, LV_PART_MAIN);
-    lv_obj_set_style_radius(marker, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-
 #if CONFIG_TAB5_HMI_LANG_ZH_CN
-    page->status_label = create_label(placeholder, "准备中", &tab5_ui_zh_28,
-                                      lv_color_hex(0xE2E8F0));
+    page->status_label = create_label(body, "准备中", &tab5_ui_zh_28,
+                                      lv_color_hex(TAB5_UI_COLOR_TEXT));
 #else
-    lv_obj_t *coming_soon = create_label(placeholder, "COMING SOON",
-                                         &tab5_ui_zh_28,
-                                         lv_color_hex(0xE2E8F0));
-    lv_obj_align(coming_soon, LV_ALIGN_CENTER, 0, -20);
-
-    lv_obj_t *placeholder_text = create_label(placeholder, "MODULE PLACEHOLDER",
-                                              &tab5_ui_zh_22,
-                                              lv_color_hex(0x91A7BF));
-    lv_obj_align(placeholder_text, LV_ALIGN_CENTER, 0, 35);
-
-    page->status_label = create_label(placeholder, "Waiting for status",
-                                      &tab5_ui_zh_22,
-                                      lv_color_hex(0xC1D0E0));
+    page->status_label = create_label(body, "COMING SOON", &tab5_ui_zh_28,
+                                      lv_color_hex(TAB5_UI_COLOR_TEXT));
 #endif
-    lv_obj_set_width(page->status_label, width - 192);
-    lv_label_set_long_mode(page->status_label, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_style_text_align(page->status_label, LV_TEXT_ALIGN_CENTER,
-                                LV_PART_MAIN);
-#if CONFIG_TAB5_HMI_LANG_ZH_CN
-    lv_obj_align(page->status_label, LV_ALIGN_CENTER, 0, 0);
-#else
-    lv_obj_align(page->status_label, LV_ALIGN_CENTER, 0, 92);
-#endif
+    lv_obj_center(page->status_label);
 }
 
 void tab5_ui_shell_create(lv_display_t *display)
@@ -1769,10 +2018,7 @@ void tab5_ui_shell_create(lv_display_t *display)
 
     const lv_coord_t width = lv_display_get_horizontal_resolution(display);
     const lv_coord_t height = lv_display_get_vertical_resolution(display);
-    lv_obj_set_style_bg_color(s_shell.root, lv_color_hex(0x0B1220), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(s_shell.root, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(s_shell.root, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(s_shell.root, 0, LV_PART_MAIN);
+    apply_page_background(s_shell.root);
     lv_obj_set_scrollable(s_shell.root, false);
 
     create_home_view(width, height);
@@ -1782,6 +2028,7 @@ void tab5_ui_shell_create(lv_display_t *display)
     /* This top-right overlay stays visible over the home screen and every
      * module page. It is created last so it sits above the page views. */
     create_system_status_panel(width);
+    set_system_status_position(true);
     /* Created after the status panel so the tapped picture covers the whole
      * screen, including the status overlay and all page chrome. */
     create_picture_fullscreen_overlay(width, height);
@@ -2046,7 +2293,7 @@ void tab5_ui_shell_set_wifi_access_points(
             lv_obj_t *empty_label = create_label(page->wifi_ap_list,
                                                   empty_text,
                                                   &tab5_ui_zh_28,
-                                                  lv_color_hex(0x91A7BF));
+                                                  lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
             lv_obj_center(empty_label);
         }
         return;
@@ -2083,6 +2330,7 @@ void tab5_ui_shell_clear_wifi_password(void)
 void tab5_ui_shell_set_media_items(tab5_ui_module_id_t module,
                                    const tab5_ui_media_item_t *items,
                                    size_t count, bool truncated,
+                                   bool has_previous, bool has_next,
                                    const char *status)
 {
     const bool scan_results_available = items != NULL;
@@ -2097,24 +2345,30 @@ void tab5_ui_shell_set_media_items(tab5_ui_module_id_t module,
 
         lv_obj_clean(page->media_list);
         const size_t display_count =
-            count < TAB5_UI_MEDIA_MAX_ITEMS ? count : TAB5_UI_MEDIA_MAX_ITEMS;
+            count < TAB5_UI_MEDIA_PAGE_SIZE ? count : TAB5_UI_MEDIA_PAGE_SIZE;
         for (size_t item_index = 0; item_index < display_count; ++item_index) {
             create_media_item_row(page, item_index, &items[item_index]);
+        }
+        if (page->media_prev_button != NULL) {
+            lv_obj_set_hidden(page->media_prev_button, !has_previous);
+        }
+        if (page->media_next_button != NULL) {
+            lv_obj_set_hidden(page->media_next_button, !has_next);
         }
 
         if (display_count == 0 && scan_results_available) {
 #if CONFIG_TAB5_HMI_LANG_ZH_CN
             const char *empty_text = module == TAB5_UI_MODULE_MUSIC
-                                         ? "无 WAV / OGG"
-                                         : "无 JPG/JPEG";
+                                         ? "无音频文件"
+                                         : "无 JPEG 图片";
 #else
             const char *empty_text = module == TAB5_UI_MODULE_MUSIC
-                                         ? "NO WAV/OGG FILES"
-                                         : "NO JPG/JPEG FILES";
+                                         ? "NO AUDIO FILES"
+                                         : "NO JPEG IMAGES";
 #endif
             lv_obj_t *empty_label = create_label(page->media_list, empty_text,
                                                   &tab5_ui_zh_28,
-                                                  lv_color_hex(0x91A7BF));
+                                                  lv_color_hex(TAB5_UI_COLOR_TEXT_SECONDARY));
             lv_obj_center(empty_label);
         }
 
@@ -2130,6 +2384,32 @@ void tab5_ui_shell_set_media_items(tab5_ui_module_id_t module,
             }
             set_label_text_with_glyph_fallback(page->status_label, status_text);
         }
+        return;
+    }
+}
+
+void tab5_ui_shell_set_upload_address(const char *url)
+{
+    for (size_t i = 0; i < TAB5_UI_MODULE_COUNT; ++i) {
+        tab5_ui_page_t *page = &s_shell.pages[i];
+        if (page->module_id != TAB5_UI_MODULE_SETTINGS ||
+            page->upload_label == NULL) {
+            continue;
+        }
+        char text[TAB5_UI_UPLOAD_LABEL_MAX];
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+        const char *empty_text = "上传: 连接 Wi-Fi 后可用";
+        const char *prefix = "上传: ";
+#else
+        const char *empty_text = "UPLOAD: CONNECT WI-FI";
+        const char *prefix = "UPLOAD: ";
+#endif
+        if (url != NULL && url[0] != '\0') {
+            (void)snprintf(text, sizeof(text), "%s%s", prefix, url);
+        } else {
+            (void)snprintf(text, sizeof(text), "%s", empty_text);
+        }
+        set_label_text_with_glyph_fallback(page->upload_label, text);
         return;
     }
 }
@@ -2221,7 +2501,9 @@ void tab5_ui_shell_set_wifi_connected(bool connected)
         return;
     }
     lv_obj_set_style_text_color(s_shell.system_wifi_label,
-                                lv_color_hex(connected ? 0x4ADE80 : 0x71839A),
+                                lv_color_hex(connected
+                                                 ? TAB5_UI_COLOR_TEXT_SECONDARY
+                                                 : TAB5_UI_COLOR_TEXT_MUTED),
                                 LV_PART_MAIN);
     if (s_shell.system_wifi_off_label != NULL) {
         lv_obj_set_hidden(s_shell.system_wifi_off_label, connected);
@@ -2235,7 +2517,7 @@ void tab5_ui_shell_set_battery_status(int percent, bool present)
     }
 
     char text[32];
-    uint32_t color_hex = 0x71839A;
+    uint32_t color_hex = TAB5_UI_COLOR_TEXT_SECONDARY;
     if (present) {
         if (percent < 0) {
             percent = 0;
@@ -2245,32 +2527,18 @@ void tab5_ui_shell_set_battery_status(int percent, bool present)
         (void)snprintf(text, sizeof(text), "%s %d%%",
                        battery_symbol_for_percent(percent), percent);
         if (percent <= 10) {
-            color_hex = 0xF87171;
+            color_hex = TAB5_UI_COLOR_DANGER;
         } else if (percent <= 20) {
-            color_hex = 0xFACC15;
-        } else {
-            color_hex = 0xC1D0E0;
+            color_hex = TAB5_UI_COLOR_WARNING;
         }
     } else {
         (void)snprintf(text, sizeof(text), "%s --",
                        LV_SYMBOL_BATTERY_EMPTY);
+        color_hex = TAB5_UI_COLOR_TEXT_MUTED;
     }
     lv_label_set_text(s_shell.system_battery_label, text);
     lv_obj_set_style_text_color(s_shell.system_battery_label,
                                 lv_color_hex(color_hex), LV_PART_MAIN);
-}
-
-void tab5_ui_shell_set_touch_status(const char *text)
-{
-    if (s_shell.touch_status_label == NULL || s_shell.touch_status_dot == NULL) {
-        return;
-    }
-
-    const bool has_status = text != NULL && text[0] != '\0';
-    lv_label_set_text(s_shell.touch_status_label, has_status ? text : "");
-    lv_obj_set_style_bg_color(s_shell.touch_status_dot,
-                              lv_color_hex(has_status ? 0x4ADE80 : 0x71839A),
-                              LV_PART_MAIN);
 }
 
 void tab5_ui_shell_set_display_brightness(int percent)

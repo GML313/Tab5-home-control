@@ -15,6 +15,8 @@ extern "C" {
 #endif
 
 #define TAB5_MEDIA_VOICE_TITLE_MAX 128
+/* Keep the MCP listing/response bounded independently of the UI catalog. */
+#define TAB5_MEDIA_VOICE_MAX_TRACKS 32U
 
 /**
  * Local music catalog helpers used by the Xiaozhi MCP tools.

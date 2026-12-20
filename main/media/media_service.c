@@ -33,9 +33,11 @@
 #define WAV_BYTES_PER_FRAME      2U
 /* 2,400 mono frames at 48 kHz: 50 ms per bounded storage read/write. */
 #define WAV_STREAM_BLOCK_BYTES   (2400U * WAV_BYTES_PER_FRAME)
-#define OGG_INPUT_CHUNK_BYTES    4096U
-#define OGG_OUTPUT_INITIAL_BYTES 8192U
-#define OGG_OUTPUT_MAX_BYTES    (64U * 1024U)
+#define AUDIO_INPUT_CHUNK_BYTES    4096U
+#define AUDIO_OUTPUT_INITIAL_BYTES 8192U
+/* FLAC frames can use large block sizes and 24/32-bit samples; grow lazily from
+ * PSRAM only when the decoder asks for a bigger output frame. */
+#define AUDIO_OUTPUT_MAX_BYTES    (1024U * 1024U)
 
 static const char *TAG = "media_service";
 
@@ -120,56 +122,116 @@ const char *media_file_basename(const media_file_entry_t *entry)
     return basename_from_path(entry->path);
 }
 
+bool media_file_type_is_audio(media_file_type_t type)
+{
+    switch (type) {
+    case MEDIA_FILE_TYPE_WAV:
+    case MEDIA_FILE_TYPE_OGG:
+    case MEDIA_FILE_TYPE_MP3:
+    case MEDIA_FILE_TYPE_FLAC:
+    case MEDIA_FILE_TYPE_M4A:
+    case MEDIA_FILE_TYPE_AAC:
+        return true;
+    case MEDIA_FILE_TYPE_JPEG:
+    default:
+        return false;
+    }
+}
+
+const char *media_file_type_name(media_file_type_t type)
+{
+    switch (type) {
+    case MEDIA_FILE_TYPE_WAV:
+        return "WAV";
+    case MEDIA_FILE_TYPE_JPEG:
+        return "JPG";
+    case MEDIA_FILE_TYPE_OGG:
+        return "OGG";
+    case MEDIA_FILE_TYPE_MP3:
+        return "MP3";
+    case MEDIA_FILE_TYPE_FLAC:
+        return "FLAC";
+    case MEDIA_FILE_TYPE_M4A:
+        return "M4A";
+    case MEDIA_FILE_TYPE_AAC:
+        return "AAC";
+    default:
+        return "?";
+    }
+}
+
+void media_file_list_clear(media_file_list_t *list)
+{
+    if (list == NULL) {
+        return;
+    }
+    if (list->entries != NULL) {
+        heap_caps_free(list->entries);
+    }
+    memset(list, 0, sizeof(*list));
+}
+
+esp_err_t media_file_list_append(media_file_list_t *list,
+                                 const media_file_entry_t *entry)
+{
+    if (list == NULL || entry == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (list->count >= MEDIA_BROWSER_MAX_ENTRIES) {
+        list->truncated = true;
+        return ESP_ERR_INVALID_SIZE;
+    }
+    if (list->count == list->capacity) {
+        size_t next_capacity =
+            list->capacity == 0 ? 32U : list->capacity * 2U;
+        if (next_capacity > MEDIA_BROWSER_MAX_ENTRIES) {
+            next_capacity = MEDIA_BROWSER_MAX_ENTRIES;
+        }
+        media_file_entry_t *grown = heap_caps_realloc(
+            list->entries, next_capacity * sizeof(*grown),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (grown == NULL) {
+            list->truncated = true;
+            return ESP_ERR_NO_MEM;
+        }
+        list->entries = grown;
+        list->capacity = next_capacity;
+    }
+    list->entries[list->count++] = *entry;
+    return ESP_OK;
+}
+
 static media_file_type_t supported_file_type(const char *name, bool *supported)
 {
     const char *basename = basename_from_path(name);
     const char *extension = strrchr(basename, '.');
     *supported = false;
-
     if (extension == NULL) {
         return MEDIA_FILE_TYPE_WAV;
     }
 
     ++extension;
-    const size_t extension_length = strlen(extension);
-    if (extension_length == 3 &&
-        tolower((unsigned char)extension[0]) == 'w' &&
-        tolower((unsigned char)extension[1]) == 'a' &&
-        tolower((unsigned char)extension[2]) == 'v') {
-        *supported = true;
-        return MEDIA_FILE_TYPE_WAV;
-    }
+    static const struct {
+        const char *extension;
+        media_file_type_t type;
+    } formats[] = {
+        {"wav", MEDIA_FILE_TYPE_WAV},
+        {"jpg", MEDIA_FILE_TYPE_JPEG},
+        {"jpeg", MEDIA_FILE_TYPE_JPEG},
+        {"ogg", MEDIA_FILE_TYPE_OGG},
+        {"opus", MEDIA_FILE_TYPE_OGG},
+        {"mp3", MEDIA_FILE_TYPE_MP3},
+        {"flac", MEDIA_FILE_TYPE_FLAC},
+        {"m4a", MEDIA_FILE_TYPE_M4A},
+        {"aac", MEDIA_FILE_TYPE_AAC},
+    };
 
-    if (extension_length == 3 &&
-        tolower((unsigned char)extension[0]) == 'j' &&
-        tolower((unsigned char)extension[1]) == 'p' &&
-        tolower((unsigned char)extension[2]) == 'g') {
-        *supported = true;
-        return MEDIA_FILE_TYPE_JPEG;
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i) {
+        if (strcasecmp(extension, formats[i].extension) == 0) {
+            *supported = true;
+            return formats[i].type;
+        }
     }
-
-    if (extension_length == 4 &&
-        tolower((unsigned char)extension[0]) == 'j' &&
-        tolower((unsigned char)extension[1]) == 'p' &&
-        tolower((unsigned char)extension[2]) == 'e' &&
-        tolower((unsigned char)extension[3]) == 'g') {
-        *supported = true;
-        return MEDIA_FILE_TYPE_JPEG;
-    }
-
-    if ((extension_length == 3 &&
-         tolower((unsigned char)extension[0]) == 'o' &&
-         tolower((unsigned char)extension[1]) == 'g' &&
-         tolower((unsigned char)extension[2]) == 'g') ||
-        (extension_length == 4 &&
-         tolower((unsigned char)extension[0]) == 'o' &&
-         tolower((unsigned char)extension[1]) == 'p' &&
-         tolower((unsigned char)extension[2]) == 'u' &&
-         tolower((unsigned char)extension[3]) == 's')) {
-        *supported = true;
-        return MEDIA_FILE_TYPE_OGG;
-    }
-
     return MEDIA_FILE_TYPE_WAV;
 }
 
@@ -272,7 +334,7 @@ esp_err_t media_browser_scan_directory(const char *directory,
     if (result == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    memset(result, 0, sizeof(*result));
+    media_file_list_clear(result);
 
     if (directory == NULL ||
         (!path_is_under_mount(directory, BSP_SD_MOUNT_POINT) &&
@@ -374,16 +436,20 @@ esp_err_t media_browser_scan_directory(const char *directory,
                     continue;
                 }
 
-                if (result->count == MEDIA_BROWSER_MAX_ENTRIES) {
+                media_file_entry_t entry = {
+                    .type = file_type,
+                };
+                memcpy(entry.path, full_path, (size_t)path_length + 1U);
+                const esp_err_t append_err =
+                    media_file_list_append(result, &entry);
+                if (append_err != ESP_OK) {
                     result->truncated = true;
+                    if (append_err == ESP_ERR_NO_MEM) {
+                        status = append_err;
+                    }
                     stop = true;
                     break;
                 }
-
-                media_file_entry_t *entry =
-                    &result->entries[result->count++];
-                entry->type = file_type;
-                memcpy(entry->path, full_path, (size_t)path_length + 1U);
             }
 
             if (closedir(dir) != 0 && is_root && status == ESP_OK) {
@@ -407,8 +473,10 @@ esp_err_t media_browser_scan_directory(const char *directory,
         head = next;
     }
 
-    qsort(result->entries, result->count, sizeof(result->entries[0]),
-          compare_media_entries);
+    if (result->count > 1) {
+        qsort(result->entries, result->count, sizeof(result->entries[0]),
+              compare_media_entries);
+    }
     return status;
 }
 
@@ -904,8 +972,72 @@ cleanup:
     return result;
 }
 
-esp_err_t media_ogg_player_play(const char *path, int volume,
-                                SemaphoreHandle_t filesystem_mutex)
+static bool simple_decoder_type_for(media_file_type_t file_type,
+                                    esp_audio_simple_dec_type_t *decoder_type)
+{
+    if (decoder_type == NULL) {
+        return false;
+    }
+    switch (file_type) {
+    case MEDIA_FILE_TYPE_OGG:
+        *decoder_type = ESP_AUDIO_SIMPLE_DEC_TYPE_OGG;
+        return true;
+    case MEDIA_FILE_TYPE_MP3:
+        *decoder_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
+        return true;
+    case MEDIA_FILE_TYPE_FLAC:
+        *decoder_type = ESP_AUDIO_SIMPLE_DEC_TYPE_FLAC;
+        return true;
+    case MEDIA_FILE_TYPE_M4A:
+        *decoder_type = ESP_AUDIO_SIMPLE_DEC_TYPE_M4A;
+        return true;
+    case MEDIA_FILE_TYPE_AAC:
+        *decoder_type = ESP_AUDIO_SIMPLE_DEC_TYPE_AAC;
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* The speaker path is verified at 16-bit PCM. FLAC can decode 24/32-bit
+ * samples; convert the packed little-endian PCM in place so ES8388/I2S does
+ * not need the 24-bit clock recipe that the BSP's format reconfiguration
+ * rejected before it could update the MCLK. */
+static uint32_t player_pcm_to_s16(uint8_t *pcm, uint32_t bytes, uint8_t bits)
+{
+    const uint32_t bytes_per_sample = bits / 8U;
+    if (pcm == NULL || bytes_per_sample < 3U) {
+        return bytes;
+    }
+    const uint32_t sample_count = bytes / bytes_per_sample;
+    uint8_t *out = pcm;
+    for (uint32_t i = 0; i < sample_count; ++i) {
+        const uint8_t *in = pcm + (size_t)i * bytes_per_sample;
+        int32_t sample;
+        if (bytes_per_sample == 3U) {
+            sample = (int32_t)((uint32_t)in[0] |
+                               ((uint32_t)in[1] << 8) |
+                               ((uint32_t)in[2] << 16));
+            if (sample & 0x00800000) {
+                sample |= (int32_t)0xFF000000;
+            }
+            sample >>= 8;
+        } else {
+            sample = (int32_t)((uint32_t)in[0] |
+                               ((uint32_t)in[1] << 8) |
+                               ((uint32_t)in[2] << 16) |
+                               ((uint32_t)in[3] << 24));
+            sample >>= 16;
+        }
+        out[2U * i] = (uint8_t)(sample & 0xFF);
+        out[2U * i + 1U] = (uint8_t)((sample >> 8) & 0xFF);
+    }
+    return sample_count * 2U;
+}
+
+esp_err_t media_audio_player_play(const char *path, media_file_type_t type,
+                                  int volume,
+                                  SemaphoreHandle_t filesystem_mutex)
 {
     if (path == NULL || filesystem_mutex == NULL ||
         (!path_is_under_mount(path, BSP_SD_MOUNT_POINT) &&
@@ -913,19 +1045,25 @@ esp_err_t media_ogg_player_play(const char *path, int volume,
         strlen(path) >= MEDIA_PATH_MAX_LEN || volume < 0 || volume > 100) {
         return ESP_ERR_INVALID_ARG;
     }
+    esp_audio_simple_dec_type_t decoder_type;
+    if (!simple_decoder_type_for(type, &decoder_type)) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     if (!claim_player()) {
         return ESP_ERR_INVALID_STATE;
     }
 
+    const char *format_name = media_file_type_name(type);
     esp_err_t result = ESP_FAIL;
     FILE *file = NULL;
     uint8_t *input_buffer = NULL;
     uint8_t *output_buffer = NULL;
-    uint32_t output_capacity = OGG_OUTPUT_INITIAL_BYTES;
+    uint32_t output_capacity = AUDIO_OUTPUT_INITIAL_BYTES;
     esp_audio_simple_dec_handle_t decoder = NULL;
     bool audio_dec_registration_attempted = false;
     bool simple_dec_registration_attempted = false;
     bool decoded_audio = false;
+    uint8_t decoded_bits = 16;
     media_output_t output = {
         .filesystem_mutex = filesystem_mutex,
         .volume = volume,
@@ -948,31 +1086,33 @@ esp_err_t media_ogg_player_play(const char *path, int volume,
 
     audio_dec_registration_attempted = true;
     if (esp_audio_dec_register_default() != ESP_AUDIO_ERR_OK) {
-        ESP_LOGW(TAG, "Could not register audio decoders for OGG playback");
+        ESP_LOGW(TAG, "Could not register audio decoders for %s playback",
+                 format_name);
         result = ESP_ERR_NOT_SUPPORTED;
         goto cleanup;
     }
     simple_dec_registration_attempted = true;
     if (esp_audio_simple_dec_register_default() != ESP_AUDIO_ERR_OK) {
-        ESP_LOGW(TAG, "Could not register simple OGG parser");
+        ESP_LOGW(TAG, "Could not register simple decoders for %s",
+                 format_name);
         result = ESP_ERR_NOT_SUPPORTED;
         goto cleanup;
     }
 
     esp_audio_simple_dec_cfg_t decoder_config = {
-        .dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_OGG,
+        .dec_type = decoder_type,
         .dec_cfg = NULL,
         .cfg_size = 0,
         .use_frame_dec = false,
     };
     if (esp_audio_simple_dec_open(&decoder_config, &decoder) !=
         ESP_AUDIO_ERR_OK) {
-        ESP_LOGW(TAG, "Could not open OGG decoder for %s", path);
+        ESP_LOGW(TAG, "Could not open %s decoder for %s", format_name, path);
         result = ESP_ERR_NOT_SUPPORTED;
         goto cleanup;
     }
 
-    input_buffer = malloc(OGG_INPUT_CHUNK_BYTES);
+    input_buffer = malloc(AUDIO_INPUT_CHUNK_BYTES);
     output_buffer = malloc(output_capacity);
     if (input_buffer == NULL || output_buffer == NULL) {
         result = ESP_ERR_NO_MEM;
@@ -986,7 +1126,7 @@ esp_err_t media_ogg_player_play(const char *path, int volume,
         }
 
         const size_t input_size = fread(input_buffer, 1,
-                                        OGG_INPUT_CHUNK_BYTES, file);
+                                        AUDIO_INPUT_CHUNK_BYTES, file);
         if (input_size == 0) {
             if (ferror(file)) {
                 result = ESP_FAIL;
@@ -1012,7 +1152,7 @@ esp_err_t media_ogg_player_play(const char *path, int volume,
                 esp_audio_simple_dec_process(decoder, &raw, &frame);
             if (decode_result == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
                 if (frame.needed_size <= output_capacity ||
-                    frame.needed_size > OGG_OUTPUT_MAX_BYTES) {
+                    frame.needed_size > AUDIO_OUTPUT_MAX_BYTES) {
                     result = ESP_ERR_INVALID_SIZE;
                     goto cleanup;
                 }
@@ -1027,7 +1167,7 @@ esp_err_t media_ogg_player_play(const char *path, int volume,
                 continue;
             }
             if (decode_result != ESP_AUDIO_ERR_OK || raw.consumed > raw.len) {
-                ESP_LOGW(TAG, "OGG decode failed for %s: %d", path,
+                ESP_LOGW(TAG, "%s decode failed for %s: %d", format_name, path,
                          (int)decode_result);
                 result = ESP_ERR_NOT_SUPPORTED;
                 goto cleanup;
@@ -1036,13 +1176,18 @@ esp_err_t media_ogg_player_play(const char *path, int volume,
             if (frame.decoded_size > 0) {
                 if (!decoded_audio) {
                     esp_audio_simple_dec_info_t audio_info = {0};
-                    if (esp_audio_simple_dec_get_info(decoder, &audio_info) !=
-                            ESP_AUDIO_ERR_OK ||
+                    const esp_audio_err_t info_result =
+                        esp_audio_simple_dec_get_info(decoder, &audio_info);
+                    const uint8_t bits = audio_info.bits_per_sample;
+                    const bool supported_bits =
+                        bits == 16 || bits == 24 || bits == 32;
+                    if (info_result != ESP_AUDIO_ERR_OK ||
                         audio_info.sample_rate == 0 ||
                         audio_info.channel == 0 || audio_info.channel > 2 ||
-                        audio_info.bits_per_sample != 16) {
+                        !supported_bits) {
                         ESP_LOGW(TAG,
-                                 "Unsupported OGG PCM format: rate=%lu channels=%u bits=%u",
+                                 "Unsupported %s PCM format: rate=%lu channels=%u bits=%u",
+                                 format_name,
                                  (unsigned long)audio_info.sample_rate,
                                  (unsigned)audio_info.channel,
                                  (unsigned)audio_info.bits_per_sample);
@@ -1050,10 +1195,11 @@ esp_err_t media_ogg_player_play(const char *path, int volume,
                         goto cleanup;
                     }
 
+                    decoded_bits = audio_info.bits_per_sample;
                     esp_codec_dev_sample_info_t sample_info = {
                         .sample_rate = audio_info.sample_rate,
                         .channel = audio_info.channel,
-                        .bits_per_sample = audio_info.bits_per_sample,
+                        .bits_per_sample = 16,
                         .channel_mask = 0,
                         .mclk_multiple = 0,
                     };
@@ -1064,15 +1210,22 @@ esp_err_t media_ogg_player_play(const char *path, int volume,
                     }
                     decoded_audio = true;
                     ESP_LOGI(TAG,
-                             "OGG playback started rate=%lu channels=%u bits=%u",
+                             "%s playback started rate=%lu channels=%u source_bits=%u output_bits=16",
+                             format_name,
                              (unsigned long)audio_info.sample_rate,
                              (unsigned)audio_info.channel,
-                             (unsigned)audio_info.bits_per_sample);
+                             (unsigned)decoded_bits);
                 }
 
+                uint32_t write_size = frame.decoded_size;
+                if (decoded_bits > 16) {
+                    write_size = player_pcm_to_s16(frame.buffer,
+                                                   frame.decoded_size,
+                                                   decoded_bits);
+                }
                 if (frame.decoded_size > output_capacity ||
                     esp_codec_dev_write(output.speaker, frame.buffer,
-                                        (int)frame.decoded_size) !=
+                                        (int)write_size) !=
                         ESP_CODEC_DEV_OK) {
                     result = ESP_FAIL;
                     goto cleanup;
@@ -1080,7 +1233,8 @@ esp_err_t media_ogg_player_play(const char *path, int volume,
             }
 
             if (raw.consumed == 0 && frame.decoded_size == 0 && raw.len > 0) {
-                ESP_LOGW(TAG, "OGG decoder made no progress for %s", path);
+                ESP_LOGW(TAG, "%s decoder made no progress for %s", format_name,
+                         path);
                 result = ESP_FAIL;
                 goto cleanup;
             }

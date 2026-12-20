@@ -534,7 +534,7 @@ static esp_err_t music_list_tool_callback(
     }
     if (count == 0) {
         (void)snprintf(&text[offset], text_capacity - offset,
-                       "。未找到 WAV/OGG/Opus 文件；请确认 SD/USB 已插入后重新进入小智页面。");
+                       "。未找到可播放的音频文件；请确认 SD/USB 已插入后重新进入小智页面。");
     }
     for (size_t i = 0; i < count; ++i) {
         char label[256];
@@ -674,8 +674,9 @@ static esp_err_t add_music_list_tool(esp_mcp_t *engine)
 {
     esp_mcp_tool_t *tool = esp_mcp_tool_create_ex(
         "tab5_music_list", "List Tab5 local music",
-        "列出 SD 卡和 USB 存储中扫描到的本地音乐（WAV/OGG/Opus），返回 1 开始的序号和名称。"
-        "用户要播放本地歌曲前先调用。最多返回 32 首。",
+        "列出 SD 卡和 USB 存储中扫描到的本地音乐（MP3/FLAC/M4A/AAC/OGG/Opus/WAV），"
+        "返回 1 开始的序号和名称。用户要播放本地歌曲前先调用。"
+        "最多返回 32 首；界面列表可以浏览更多。",
         music_list_tool_callback);
     if (tool == NULL) {
         return ESP_ERR_NO_MEM;
@@ -699,7 +700,7 @@ static esp_err_t add_music_play_tool(esp_mcp_t *engine)
         return ESP_ERR_NO_MEM;
     }
     esp_mcp_property_t *index = esp_mcp_property_create_with_int_and_range(
-        "index", 0, 0, MEDIA_BROWSER_MAX_ENTRIES);
+        "index", 0, 0, TAB5_MEDIA_VOICE_MAX_TRACKS);
     esp_mcp_property_t *query =
         esp_mcp_property_create_with_string("query", "");
     if (index == NULL || query == NULL) {

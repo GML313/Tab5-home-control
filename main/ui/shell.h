@@ -44,7 +44,12 @@ typedef enum {
     TAB5_UI_MEDIA_ACTION_REFRESH = 0,
     TAB5_UI_MEDIA_ACTION_STOP,
     TAB5_UI_MEDIA_ACTION_SELECT_ITEM,
+    TAB5_UI_MEDIA_ACTION_PAGE_PREV,
+    TAB5_UI_MEDIA_ACTION_PAGE_NEXT,
 } tab5_ui_media_action_t;
+
+/* The catalog can be large, but only one small page of LVGL rows is built. */
+#define TAB5_UI_MEDIA_PAGE_SIZE 6U
 
 typedef struct {
     const char *label;
@@ -141,12 +146,20 @@ void tab5_ui_shell_set_module_status(tab5_ui_module_id_t module,
 void tab5_ui_shell_clear_wifi_password(void);
 
 /**
- * Replace the file rows on the Music or Pictures page. Labels are copied
- * before this function returns. Call while holding the BSP LVGL lock.
+ * Update the Settings-page upload address. Pass NULL when no Wi-Fi address is
+ * available. Call while holding the BSP LVGL lock.
+ */
+void tab5_ui_shell_set_upload_address(const char *url);
+
+/**
+ * Replace the current page of file rows on the Music or Pictures page.
+ * Labels are copied before this function returns. has_previous/has_next
+ * control the page-navigation buttons. Call while holding the BSP LVGL lock.
  */
 void tab5_ui_shell_set_media_items(tab5_ui_module_id_t module,
                                    const tab5_ui_media_item_t *items,
                                    size_t count, bool truncated,
+                                   bool has_previous, bool has_next,
                                    const char *status);
 
 /** Show a decoded full-image preview from an absolute VFS path. */
@@ -155,12 +168,6 @@ bool tab5_ui_shell_show_picture(const lv_image_dsc_t *preview,
 
 /** Clear the current picture preview. Call while holding the BSP LVGL lock. */
 void tab5_ui_shell_clear_picture(void);
-
-/**
- * Update the home screen's touch status label. Call while holding the BSP
- * LVGL lock. Passing NULL clears the label and returns its indicator to idle.
- */
-void tab5_ui_shell_set_touch_status(const char *text);
 
 /**
  * Update the top-right Wi-Fi connection icon. Call while holding the BSP LVGL

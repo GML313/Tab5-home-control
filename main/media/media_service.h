@@ -16,9 +16,9 @@
 extern "C" {
 #endif
 
-/* Enumeration is deliberately bounded. Keep the list in static/PSRAM storage
- * or on a task with enough stack; it is too large for a small UI task stack. */
-#define MEDIA_BROWSER_MAX_ENTRIES 32
+/* The catalog is dynamic, but deliberately bounded so a huge card cannot
+ * exhaust PSRAM. The UI only instantiates one page of rows at a time. */
+#define MEDIA_BROWSER_MAX_ENTRIES 1024
 #define MEDIA_PATH_MAX_LEN        512
 #define MEDIA_WAV_DEFAULT_VOLUME  50
 
@@ -26,6 +26,10 @@ typedef enum {
     MEDIA_FILE_TYPE_WAV = 0,
     MEDIA_FILE_TYPE_JPEG,
     MEDIA_FILE_TYPE_OGG,
+    MEDIA_FILE_TYPE_MP3,
+    MEDIA_FILE_TYPE_FLAC,
+    MEDIA_FILE_TYPE_M4A,
+    MEDIA_FILE_TYPE_AAC,
 } media_file_type_t;
 
 typedef struct {
@@ -35,30 +39,48 @@ typedef struct {
 } media_file_entry_t;
 
 typedef struct {
+    /* Entries are allocated from PSRAM and grow on demand. */
+    media_file_entry_t *entries;
     size_t count;
-    /* True when the scan could not include every media file (32-entry
-     * result limit, path-length limit, or directory-queue limit). */
+    size_t capacity;
+    /* True when the scan could not include every media file (entry cap,
+     * path-length limit, or directory-queue limit). */
     bool truncated;
-    media_file_entry_t entries[MEDIA_BROWSER_MAX_ENTRIES];
 } media_file_list_t;
+
+/** Release the dynamic entry array and reset the list. */
+void media_file_list_clear(media_file_list_t *list);
+
+/**
+ * Append one entry, growing the PSRAM-backed array as needed. Returns
+ * ESP_ERR_INVALID_SIZE and sets list->truncated when the entry cap is reached,
+ * or ESP_ERR_NO_MEM when PSRAM cannot grow.
+ */
+esp_err_t media_file_list_append(media_file_list_t *list,
+                                 const media_file_entry_t *entry);
+
+bool media_file_type_is_audio(media_file_type_t type);
+
+/** Short uppercase format name for logs/status labels. */
+const char *media_file_type_name(media_file_type_t type);
 
 /**
  * Recursively scan directory and all descendant directories for .wav, .ogg,
- * .opus, .jpg, and .jpeg. Traversal is breadth-first; hidden files/directories
- * and Windows metadata directories are skipped.
+ * .opus, .mp3, .flac, .m4a, .aac, .jpg, and .jpeg. Traversal is breadth-first;
+ * hidden files/directories and Windows metadata directories are skipped.
  *
- * directory must be an absolute path equal to BSP_SD_MOUNT_POINT or
- * STORAGE_USB_MOUNT_POINT, or a child directory of either mount. This function
- * does not mount, unmount, or modify a volume. The selected FAT volume must
- * already be mounted. A small directory queue is allocated from PSRAM and is
- * bounded; paths and the result list are bounded by MEDIA_PATH_MAX_LEN and
+ * The scanner clears result before scanning and allocates entries dynamically
+ * from PSRAM. directory must be an absolute path equal to BSP_SD_MOUNT_POINT
+ * or STORAGE_USB_MOUNT_POINT, or a child directory of either mount. This
+ * function does not mount, unmount, or modify a volume. The selected FAT volume
+ * must already be mounted. A small directory queue is allocated from PSRAM and
+ * is bounded; paths and the result list are bounded by MEDIA_PATH_MAX_LEN and
  * MEDIA_BROWSER_MAX_ENTRIES.
  *
  * Caller context/locking: call from a non-LVGL task. The caller must serialize
- * this call with media_wav_player_play() and SD/USB mount/unmount operations
- * using the application's shared filesystem mutex. Do not hold the LVGL
- * display lock while scanning. On an I/O error, count may contain partial
- * results.
+ * this call with the audio players and SD/USB mount/unmount operations using
+ * the application's shared filesystem mutex. Do not hold the LVGL display lock
+ * while scanning. On an I/O error, count may contain partial results.
  */
 esp_err_t media_browser_scan_directory(const char *directory,
                                        media_file_list_t *result);
@@ -95,14 +117,20 @@ esp_err_t media_wav_player_play(const char *path, int volume,
                                 SemaphoreHandle_t filesystem_mutex);
 
 /**
- * Decode and play an OGG or Ogg Opus file through the Tab5 speaker.
- * The selected Espressif decoder must support the stream's contained codec.
- * The source volume must already be mounted. filesystem_mutex is acquired and
- * released by the player (and released while paused), with the same rules as
- * media_wav_player_play().
+ * Decode and play a compressed audio file through the Tab5 speaker.
+ *
+ * Supported types are OGG/Opus, MP3, FLAC, AAC, and M4A. The Espressif
+ * simple-decoder path reports the sample rate, channels, and bit depth; this
+ * player accepts 16-bit PCM and also FLAC's 24/32-bit packed PCM, downconverting
+ * the latter to 16-bit for the speaker. Only one or two channels are accepted.
+ * Other input formats must use media_wav_player_play(). The source volume must
+ * already be mounted.
+ * filesystem_mutex is acquired and released by the player (and released
+ * while paused), with the same rules as media_wav_player_play().
  */
-esp_err_t media_ogg_player_play(const char *path, int volume,
-                                SemaphoreHandle_t filesystem_mutex);
+esp_err_t media_audio_player_play(const char *path, media_file_type_t type,
+                                  int volume,
+                                  SemaphoreHandle_t filesystem_mutex);
 
 /**
  * Request playback to stop after the current bounded audio block.

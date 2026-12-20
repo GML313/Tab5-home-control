@@ -13,6 +13,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
+#include "network/tab5_media_upload.h"
 #include "network/tab5_network_probe.h"
 #include "power/tab5_battery_monitor.h"
 #include "robot/tab5_tonybot_service.h"
@@ -29,8 +30,11 @@
 static const char *TAG = "TAB5_NATIVE";
 
 #define VOICE_MUSIC_TITLE_MAX 128
+/* Preserve the uploader's maximum 1280-pixel long edge in either orientation.
+ * The fullscreen viewer aspect-fills and crops; pre-fitting the decode buffer
+ * to 1280x720 would force it to upscale a second time. */
 #define PICTURE_DECODE_MAX_WIDTH 1280
-#define PICTURE_DECODE_MAX_HEIGHT 720
+#define PICTURE_DECODE_MAX_HEIGHT 1280
 #define AUDIO_DMA_HEAP_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT)
 
 static void log_audio_dma_heap(const char *stage)
@@ -77,8 +81,10 @@ static bool s_media_scan_started;
 static bool s_media_playback_started;
 static media_file_list_t s_media_file_list;
 static media_file_list_t s_media_scan_scratch;
-static tab5_ui_media_item_t s_media_ui_items[MEDIA_BROWSER_MAX_ENTRIES];
-static char s_media_ui_labels[MEDIA_BROWSER_MAX_ENTRIES][256];
+static tab5_ui_media_item_t s_media_ui_items[TAB5_UI_MEDIA_PAGE_SIZE];
+static char s_media_ui_labels[TAB5_UI_MEDIA_PAGE_SIZE][256];
+static size_t s_media_page;
+static tab5_ui_module_id_t s_media_page_module;
 static char s_media_play_path[MEDIA_PATH_MAX_LEN];
 static media_file_type_t s_media_play_type;
 static char s_current_picture_path[MEDIA_PATH_MAX_LEN];
@@ -90,6 +96,9 @@ static bool s_media_scan_had_error;
 static uint32_t s_storage_epoch;
 static portMUX_TYPE s_media_request_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_storage_epoch_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_picture_decode_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_picture_decode_generation;
+static bool s_picture_decode_active;
 static bool s_media_stop_requested;
 static QueueHandle_t s_keyboard_input_queue;
 
@@ -109,7 +118,8 @@ static bool s_voice_connect_requested;
 static portMUX_TYPE s_voice_prepare_mux = portMUX_INITIALIZER_UNLOCKED;
 
 #define MEDIA_SCAN_TASK_STACK 8192
-#define MEDIA_PLAY_TASK_STACK 16384
+#define MEDIA_PLAY_TASK_STACK 24576
+#define PICTURE_DECODE_TASK_STACK 8192
 #define VOICE_PREPARE_TASK_STACK 8192
 #define KEYBOARD_INPUT_QUEUE_LENGTH 8
 
@@ -156,7 +166,6 @@ static void keyboard_input_task(void *arg)
 }
 
 #if CONFIG_TAB5_HMI_LANG_ZH_CN
-#define STATUS_TOUCH_RECEIVED      "触控已收到"
 #define STATUS_NETWORK_FAILED     "网络扫描失败"
 #define STATUS_XIAOZHI_READY       "请先在设置中连接 Wi-Fi"
 #define STATUS_XIAOZHI_WIFI_READY  "Wi-Fi 已连接，点开始小智"
@@ -212,10 +221,10 @@ static void keyboard_input_task(void *arg)
 #define STATUS_MEDIA_PLAY_DONE    "PLAYBACK FINISHED"
 #define STATUS_MEDIA_PLAY_FAILED  "播放失败"
 #define STATUS_PICTURE_READY      "图片浏览"
+#define STATUS_PICTURE_OPENING    "正在打开图片"
 #define STATUS_PICTURE_FAILED     "图片失败"
 #define STATUS_MEDIA_BUSY         "MEDIA TASK RUNNING"
 #else
-#define STATUS_TOUCH_RECEIVED      "TOUCH RECEIVED"
 #define STATUS_NETWORK_FAILED     "NETWORK SCAN FAILED"
 #define STATUS_XIAOZHI_READY       "CONNECT WI-FI IN SETTINGS"
 #define STATUS_XIAOZHI_WIFI_READY  "WI-FI READY; TAP CONNECT"
@@ -266,6 +275,7 @@ static void keyboard_input_task(void *arg)
 #define STATUS_MEDIA_PLAY_DONE    "PLAYBACK FINISHED"
 #define STATUS_MEDIA_PLAY_FAILED  "PLAYBACK FAILED"
 #define STATUS_PICTURE_READY      "PICTURE PREVIEW"
+#define STATUS_PICTURE_OPENING    "OPENING PICTURE"
 #define STATUS_PICTURE_FAILED     "JPEG OPEN FAILED"
 #define STATUS_MEDIA_BUSY         "MEDIA TASK RUNNING"
 #define STATUS_MEDIA_SOURCES_NONE "NO SD / USB MEDIA"
@@ -541,6 +551,8 @@ static void network_service_event(const tab5_network_event_t *event,
     }
 
     char status[96];
+    char upload_url[128] = {0};
+    bool upload_update = false;
     const char *voice_status = NULL;
     bool update_access_points = false;
     bool clear_access_points = false;
@@ -656,9 +668,33 @@ static void network_service_event(const tab5_network_event_t *event,
         return;
     }
 
+    if (event->type == TAB5_NETWORK_EVENT_GOT_IP) {
+        char ipv4[16] = {0};
+        if (esp_ip4addr_ntoa(&event->ip_info.ip, ipv4, sizeof(ipv4)) != NULL) {
+            upload_update = true;
+            const esp_err_t upload_err = tab5_media_upload_service_start(
+                ipv4, s_hardware_path_mutex);
+            if (upload_err == ESP_OK) {
+                (void)snprintf(upload_url, sizeof(upload_url), "%s",
+                               tab5_media_upload_service_url());
+            } else {
+                ESP_LOGW(TAG, "Upload service startup failed: %s",
+                         esp_err_to_name(upload_err));
+            }
+        }
+    } else if (event->type == TAB5_NETWORK_EVENT_DISCONNECTED ||
+               event->type == TAB5_NETWORK_EVENT_CONNECT_FAILED ||
+               event->type == TAB5_NETWORK_EVENT_SERVICE_FAILED) {
+        upload_update = true;
+    }
+
     if (bsp_display_lock(portMAX_DELAY)) {
         if (event->type == TAB5_NETWORK_EVENT_GOT_IP) {
             tab5_ui_shell_clear_wifi_password();
+        }
+        if (upload_update) {
+            tab5_ui_shell_set_upload_address(
+                upload_url[0] != '\0' ? upload_url : NULL);
         }
         tab5_ui_shell_set_module_status(TAB5_UI_MODULE_SETTINGS, status);
         const tab5_xiaozhi_state_t xiaozhi_state =
@@ -1024,30 +1060,42 @@ static size_t utf8_prefix_length(const char *text, size_t max_bytes)
     return cut;
 }
 
-static void append_media_scan_results(const media_file_list_t *source)
+static bool media_entry_matches_module(const media_file_entry_t *entry,
+                                       tab5_ui_module_id_t module)
+{
+    if (entry == NULL) {
+        return false;
+    }
+    return module == TAB5_UI_MODULE_MUSIC
+               ? media_file_type_is_audio(entry->type)
+               : entry->type == MEDIA_FILE_TYPE_JPEG;
+}
+
+static esp_err_t append_media_scan_results(const media_file_list_t *source)
 {
     if (source == NULL) {
-        return;
+        return ESP_ERR_INVALID_ARG;
     }
 
     for (size_t i = 0; i < source->count; ++i) {
-        if (s_media_file_list.count >= MEDIA_BROWSER_MAX_ENTRIES) {
+        const esp_err_t append_err =
+            media_file_list_append(&s_media_file_list, &source->entries[i]);
+        if (append_err != ESP_OK) {
             s_media_file_list.truncated = true;
-            break;
+            return append_err;
         }
-        s_media_file_list.entries[s_media_file_list.count++] =
-            source->entries[i];
     }
     if (source->truncated) {
         s_media_file_list.truncated = true;
     }
+    return ESP_OK;
 }
 
 /* Called while holding the shared filesystem mutex. A missing card does not
  * prevent the other medium from being scanned. */
 static esp_err_t scan_media_sources(void)
 {
-    memset(&s_media_file_list, 0, sizeof(s_media_file_list));
+    media_file_list_clear(&s_media_file_list);
     s_media_sd_ready = false;
     s_media_usb_ready = false;
     s_media_scan_had_error = false;
@@ -1064,10 +1112,15 @@ static esp_err_t scan_media_sources(void)
     if (sd_mount_result == ESP_OK && bsp_sdcard_get_handle() != NULL) {
         s_media_sd_ready = true;
         any_scan_ready = true;
-        memset(&s_media_scan_scratch, 0, sizeof(s_media_scan_scratch));
         const esp_err_t scan_result = media_browser_scan_directory(
             storage_sdcard_mount_path(), &s_media_scan_scratch);
-        append_media_scan_results(&s_media_scan_scratch);
+        const esp_err_t append_result =
+            append_media_scan_results(&s_media_scan_scratch);
+        if (append_result == ESP_ERR_NO_MEM) {
+            s_media_scan_had_error = true;
+            ESP_LOGW(TAG, "SD media catalog could not grow: %s",
+                     esp_err_to_name(append_result));
+        }
         if (scan_result == ESP_OK) {
             any_scan_succeeded = true;
         } else {
@@ -1081,10 +1134,15 @@ static esp_err_t scan_media_sources(void)
     s_media_usb_ready = storage_usb_msc_is_mounted();
     if (s_media_usb_ready) {
         any_scan_ready = true;
-        memset(&s_media_scan_scratch, 0, sizeof(s_media_scan_scratch));
         const esp_err_t scan_result = media_browser_scan_directory(
             STORAGE_USB_MOUNT_POINT, &s_media_scan_scratch);
-        append_media_scan_results(&s_media_scan_scratch);
+        const esp_err_t append_result =
+            append_media_scan_results(&s_media_scan_scratch);
+        if (append_result == ESP_ERR_NO_MEM) {
+            s_media_scan_had_error = true;
+            ESP_LOGW(TAG, "USB media catalog could not grow: %s",
+                     esp_err_to_name(append_result));
+        }
         if (scan_result == ESP_OK) {
             any_scan_succeeded = true;
         } else {
@@ -1187,6 +1245,88 @@ static void start_voice_music_prepare(void)
     }
 }
 
+static size_t media_module_item_count(tab5_ui_module_id_t module)
+{
+    size_t total = 0;
+    for (size_t i = 0; i < s_media_file_list.count; ++i) {
+        if (media_entry_matches_module(&s_media_file_list.entries[i],
+                                      module)) {
+            ++total;
+        }
+    }
+    return total;
+}
+
+/* Call while holding the BSP display lock. Only the visible page is built. */
+static void show_media_page(tab5_ui_module_id_t module, size_t requested_page)
+{
+    const size_t page_size = TAB5_UI_MEDIA_PAGE_SIZE;
+    const size_t total = media_module_item_count(module);
+    const size_t page_count =
+        total == 0 ? 0 : (total + page_size - 1U) / page_size;
+    size_t page = requested_page;
+    if (page_count == 0) {
+        page = 0;
+    } else if (page >= page_count) {
+        page = page_count - 1;
+    }
+
+    s_media_page = page;
+    s_media_page_module = module;
+    const size_t first = page * page_size;
+    const size_t end = first + page_size;
+    size_t slot = 0;
+    size_t filtered_index = 0;
+    for (size_t i = 0;
+         i < s_media_file_list.count && slot < page_size; ++i) {
+        const media_file_entry_t *entry = &s_media_file_list.entries[i];
+        if (!media_entry_matches_module(entry, module)) {
+            continue;
+        }
+        if (filtered_index >= first && filtered_index < end) {
+            const char *source =
+                path_is_under_mount(entry->path, BSP_SD_MOUNT_POINT)
+                    ? "[SD] "
+                    : "[USB] ";
+            const char *base = media_file_basename(entry);
+            if (base == NULL) {
+                base = "";
+            }
+            const size_t base_length = utf8_prefix_length(base, 248);
+            (void)snprintf(s_media_ui_labels[slot],
+                           sizeof(s_media_ui_labels[slot]), "%s%.*s",
+                           source, (int)base_length, base);
+            s_media_ui_items[slot].label = s_media_ui_labels[slot];
+            s_media_ui_items[slot].token = i;
+            ++slot;
+        }
+        ++filtered_index;
+    }
+
+    char status[128];
+    const unsigned current_page =
+        page_count == 0 ? 0U : (unsigned)(page + 1U);
+    const unsigned pages = (unsigned)page_count;
+#if CONFIG_TAB5_HMI_LANG_ZH_CN
+    (void)snprintf(status, sizeof(status), "%s %s / %s: %u [%u/%u]%s",
+                   s_media_sd_ready ? "SD已就绪" : "无SD",
+                   s_media_usb_ready ? "USB已就绪" : "无USB",
+                   module == TAB5_UI_MODULE_MUSIC ? "MUSIC" : "JPG",
+                   (unsigned)total, current_page, pages,
+                   s_media_scan_had_error ? " / 部分读取失败" : "");
+#else
+    (void)snprintf(status, sizeof(status), "%s / %s / %s: %u [%u/%u]%s",
+                   s_media_sd_ready ? "SD READY" : "NO SD",
+                   s_media_usb_ready ? "USB READY" : "NO USB",
+                   module == TAB5_UI_MODULE_MUSIC ? "MUSIC" : "JPG",
+                   (unsigned)total, current_page, pages,
+                   s_media_scan_had_error ? " / PARTIAL READ ERROR" : "");
+#endif
+    tab5_ui_shell_set_media_items(module, s_media_ui_items, slot,
+                                  s_media_file_list.truncated, page > 0,
+                                  page + 1U < page_count, status);
+}
+
 static void media_scan_task(void *arg)
 {
     const tab5_ui_module_id_t module =
@@ -1205,57 +1345,14 @@ static void media_scan_task(void *arg)
         if (scan_epoch != storage_epoch_get()) {
             ESP_LOGI(TAG, "MEDIA_SCAN_DISCARDED storage changed during scan");
         } else if (result != ESP_OK) {
-            tab5_ui_shell_set_media_items(module, NULL, 0, false,
+            s_media_page = 0;
+            s_media_page_module = module;
+            tab5_ui_shell_set_media_items(module, NULL, 0, false, false, false,
                                           s_media_sd_ready || s_media_usb_ready
                                               ? STATUS_MEDIA_SCAN_FAILED
                                               : STATUS_MEDIA_SOURCES_NONE);
         } else {
-            size_t item_count = 0;
-            for (size_t i = 0; i < s_media_file_list.count; ++i) {
-                const media_file_entry_t *entry =
-                    &s_media_file_list.entries[i];
-                const bool wanted_type = module == TAB5_UI_MODULE_MUSIC
-                    ? entry->type == MEDIA_FILE_TYPE_WAV ||
-                          entry->type == MEDIA_FILE_TYPE_OGG
-                    : entry->type == MEDIA_FILE_TYPE_JPEG;
-                if (!wanted_type) {
-                    continue;
-                }
-                const char *source = path_is_under_mount(
-                                         entry->path, BSP_SD_MOUNT_POINT)
-                                         ? "[SD] "
-                                         : "[USB] ";
-                const char *base = media_file_basename(entry);
-                const size_t base_length = utf8_prefix_length(base, 248);
-                (void)snprintf(s_media_ui_labels[item_count],
-                               sizeof(s_media_ui_labels[item_count]),
-                               "%s%.*s", source, (int)base_length, base);
-                s_media_ui_items[item_count].label =
-                    s_media_ui_labels[item_count];
-                s_media_ui_items[item_count].token = i;
-                ++item_count;
-            }
-
-            char status[96];
-#if CONFIG_TAB5_HMI_LANG_ZH_CN
-            (void)snprintf(status, sizeof(status),
-                           "%s %s / %s: %u%s",
-                           s_media_sd_ready ? "SD已就绪" : "无SD",
-                           s_media_usb_ready ? "USB已就绪" : "无USB",
-                           module == TAB5_UI_MODULE_MUSIC ? "WAV/OGG" : "JPG",
-                           (unsigned)item_count,
-                           s_media_scan_had_error ? " / 部分读取失败" : "");
-#else
-            (void)snprintf(status, sizeof(status),
-                           "%s / %s / %s: %u%s",
-                           s_media_sd_ready ? "SD READY" : "NO SD",
-                           s_media_usb_ready ? "USB READY" : "NO USB",
-                           module == TAB5_UI_MODULE_MUSIC ? "WAV/OGG" : "JPG",
-                           (unsigned)item_count,
-                           s_media_scan_had_error ? " / PARTIAL READ ERROR" : "");
-#endif
-            tab5_ui_shell_set_media_items(module, s_media_ui_items, item_count,
-                                          s_media_file_list.truncated, status);
+            show_media_page(module, 0);
         }
         bsp_display_unlock();
     }
@@ -1267,6 +1364,152 @@ static void media_scan_task(void *arg)
     vTaskDelete(NULL);
 }
 
+typedef struct {
+    uint32_t generation;
+    char path[MEDIA_PATH_MAX_LEN];
+} picture_decode_job_t;
+
+static void cancel_picture_decode(void)
+{
+    taskENTER_CRITICAL(&s_picture_decode_mux);
+    ++s_picture_decode_generation;
+    taskEXIT_CRITICAL(&s_picture_decode_mux);
+}
+
+static void picture_decode_task(void *arg)
+{
+    picture_decode_job_t *job = (picture_decode_job_t *)arg;
+    tab5_picture_preview_t next_preview = {0};
+    const esp_err_t decode_result = tab5_picture_preview_decode(
+        job->path, PICTURE_DECODE_MAX_WIDTH, PICTURE_DECODE_MAX_HEIGHT,
+        &next_preview);
+
+    if (bsp_display_lock(portMAX_DELAY)) {
+        bool current;
+        taskENTER_CRITICAL(&s_picture_decode_mux);
+        current = s_picture_decode_active &&
+                  s_picture_decode_generation == job->generation;
+        taskEXIT_CRITICAL(&s_picture_decode_mux);
+        if (current) {
+            if (decode_result != ESP_OK) {
+                show_media_page(TAB5_UI_MODULE_PICTURES, s_media_page);
+                tab5_ui_shell_set_module_status(TAB5_UI_MODULE_PICTURES,
+                                                STATUS_PICTURE_FAILED);
+                ESP_LOGW(TAG, "Could not decode JPEG preview path=%s result=%s",
+                         job->path, esp_err_to_name(decode_result));
+            } else {
+                tab5_picture_preview_t previous_preview = s_picture_preview;
+                s_picture_preview = next_preview;
+                next_preview.pixels = NULL;
+                s_picture_preview_image = (lv_image_dsc_t) {
+                    .header = {
+                        .magic = LV_IMAGE_HEADER_MAGIC,
+                        .cf = LV_COLOR_FORMAT_RGB565,
+                        .w = s_picture_preview.width,
+                        .h = s_picture_preview.height,
+                        .stride = s_picture_preview.stride,
+                    },
+                    .data_size = s_picture_preview.data_size,
+                    .data = s_picture_preview.pixels,
+                };
+                if (!tab5_ui_shell_show_picture(&s_picture_preview_image,
+                                                job->path)) {
+                    tab5_picture_preview_release(&s_picture_preview);
+                    s_picture_preview = previous_preview;
+                    if (s_picture_preview.pixels != NULL) {
+                        s_picture_preview_image = (lv_image_dsc_t) {
+                            .header = {
+                                .magic = LV_IMAGE_HEADER_MAGIC,
+                                .cf = LV_COLOR_FORMAT_RGB565,
+                                .w = s_picture_preview.width,
+                                .h = s_picture_preview.height,
+                                .stride = s_picture_preview.stride,
+                            },
+                            .data_size = s_picture_preview.data_size,
+                            .data = s_picture_preview.pixels,
+                        };
+                    } else {
+                        memset(&s_picture_preview_image, 0,
+                               sizeof(s_picture_preview_image));
+                        tab5_ui_shell_clear_picture();
+                    }
+                    show_media_page(TAB5_UI_MODULE_PICTURES, s_media_page);
+                    tab5_ui_shell_set_module_status(
+                        TAB5_UI_MODULE_PICTURES, STATUS_PICTURE_FAILED);
+                    ESP_LOGW(TAG, "Could not present decoded JPEG preview: %s",
+                             job->path);
+                } else {
+                    tab5_picture_preview_release(&previous_preview);
+                    memcpy(s_current_picture_path, job->path,
+                           strlen(job->path) + 1U);
+                    show_media_page(TAB5_UI_MODULE_PICTURES, s_media_page);
+                    ESP_LOGI(TAG, "PICTURE_OPENED path=%s preview=%ux%u",
+                             job->path, (unsigned)s_picture_preview.width,
+                             (unsigned)s_picture_preview.height);
+                }
+            }
+        }
+        taskENTER_CRITICAL(&s_picture_decode_mux);
+        s_picture_decode_active = false;
+        taskEXIT_CRITICAL(&s_picture_decode_mux);
+        bsp_display_unlock();
+    } else {
+        taskENTER_CRITICAL(&s_picture_decode_mux);
+        s_picture_decode_active = false;
+        taskEXIT_CRITICAL(&s_picture_decode_mux);
+    }
+
+    if (next_preview.pixels != NULL) {
+        tab5_picture_preview_release(&next_preview);
+    }
+    heap_caps_free(job);
+    vTaskDeleteWithCaps(NULL);
+}
+
+static esp_err_t start_picture_decode(const char *path)
+{
+    if (path == NULL || path[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const size_t path_length = strlen(path);
+    if (path_length >= MEDIA_PATH_MAX_LEN) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    picture_decode_job_t *job = heap_caps_malloc(
+        sizeof(*job), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (job == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    bool busy;
+    uint32_t generation = 0;
+    taskENTER_CRITICAL(&s_picture_decode_mux);
+    busy = s_picture_decode_active;
+    if (!busy) {
+        s_picture_decode_active = true;
+        ++s_picture_decode_generation;
+        generation = s_picture_decode_generation;
+    }
+    taskEXIT_CRITICAL(&s_picture_decode_mux);
+    if (busy) {
+        heap_caps_free(job);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    job->generation = generation;
+    memcpy(job->path, path, path_length + 1U);
+    if (xTaskCreateWithCaps(picture_decode_task, "tab5_pic_dec",
+                            PICTURE_DECODE_TASK_STACK, job, 5, NULL,
+                            MALLOC_CAP_SPIRAM) != pdPASS) {
+        taskENTER_CRITICAL(&s_picture_decode_mux);
+        s_picture_decode_active = false;
+        taskEXIT_CRITICAL(&s_picture_decode_mux);
+        heap_caps_free(job);
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
 static void queue_media_scan(tab5_ui_module_id_t module)
 {
     if (s_media_scan_started) {
@@ -1274,27 +1517,30 @@ static void queue_media_scan(tab5_ui_module_id_t module)
         return;
     }
     if (s_hardware_path_mutex == NULL) {
-        tab5_ui_shell_set_media_items(module, NULL, 0, false,
+        tab5_ui_shell_set_media_items(module, NULL, 0, false, false, false,
                                       STATUS_TASK_FAILED);
         return;
     }
 
     s_media_scan_started = true;
-    memset(&s_media_file_list, 0, sizeof(s_media_file_list));
+    media_file_list_clear(&s_media_file_list);
+    s_media_page = 0;
+    s_media_page_module = module;
     if (module == TAB5_UI_MODULE_PICTURES) {
+        cancel_picture_decode();
         tab5_ui_shell_clear_picture();
         tab5_picture_preview_release(&s_picture_preview);
         memset(&s_picture_preview_image, 0, sizeof(s_picture_preview_image));
         s_current_picture_path[0] = '\0';
     }
-    tab5_ui_shell_set_media_items(module, NULL, 0, false,
+    tab5_ui_shell_set_media_items(module, NULL, 0, false, false, false,
                                   STATUS_MEDIA_SCANNING);
 
     if (xTaskCreate(media_scan_task, "tab5_media_scan",
                     MEDIA_SCAN_TASK_STACK, (void *)(uintptr_t)module,
                     5, NULL) != pdPASS) {
         s_media_scan_started = false;
-        tab5_ui_shell_set_media_items(module, NULL, 0, false,
+        tab5_ui_shell_set_media_items(module, NULL, 0, false, false, false,
                                       STATUS_TASK_FAILED);
         ESP_LOGE(TAG, "Could not create media scan task");
     }
@@ -1369,13 +1615,15 @@ static void media_playback_task(void *arg)
     const media_file_type_t play_type = s_media_play_type;
 
     if (!media_stop_requested() && s_hardware_path_mutex != NULL) {
-        result = play_type == MEDIA_FILE_TYPE_OGG
-                     ? media_ogg_player_play(play_path,
-                                             MEDIA_WAV_DEFAULT_VOLUME,
-                                             s_hardware_path_mutex)
-                     : media_wav_player_play(play_path,
+        if (play_type == MEDIA_FILE_TYPE_WAV) {
+            result = media_wav_player_play(play_path,
+                                           MEDIA_WAV_DEFAULT_VOLUME,
+                                           s_hardware_path_mutex);
+        } else {
+            result = media_audio_player_play(play_path, play_type,
                                              MEDIA_WAV_DEFAULT_VOLUME,
                                              s_hardware_path_mutex);
+        }
     } else if (media_stop_requested()) {
         result = ESP_OK;
     }
@@ -1409,7 +1657,7 @@ static void media_playback_task(void *arg)
 
     ESP_LOGI(TAG,
              "MEDIA_PLAYBACK_FINISHED type=%s result=%s stack_hwm=%u path=%s",
-             play_type == MEDIA_FILE_TYPE_OGG ? "OGG" : "WAV",
+             media_file_type_name(play_type),
              esp_err_to_name(result),
              (unsigned)uxTaskGetStackHighWaterMark(NULL), play_path);
     vTaskDeleteWithCaps(NULL);
@@ -1435,6 +1683,38 @@ static void on_media_event(tab5_ui_module_id_t module,
         return;
     }
 
+    if (action == TAB5_UI_MEDIA_ACTION_PAGE_PREV ||
+        action == TAB5_UI_MEDIA_ACTION_PAGE_NEXT) {
+        if (module != TAB5_UI_MODULE_MUSIC &&
+            module != TAB5_UI_MODULE_PICTURES) {
+            return;
+        }
+        if (s_media_scan_started) {
+            tab5_ui_shell_set_module_status(module, STATUS_MEDIA_BUSY);
+            return;
+        }
+        const size_t total = media_module_item_count(module);
+        const size_t page_count =
+            total == 0
+                ? 0
+                : (total + TAB5_UI_MEDIA_PAGE_SIZE - 1U) /
+                      TAB5_UI_MEDIA_PAGE_SIZE;
+        size_t page = s_media_page_module == module ? s_media_page : 0;
+        if (action == TAB5_UI_MEDIA_ACTION_PAGE_PREV) {
+            if (page == 0) {
+                return;
+            }
+            --page;
+        } else {
+            if (page + 1U >= page_count) {
+                return;
+            }
+            ++page;
+        }
+        show_media_page(module, page);
+        return;
+    }
+
     if (action != TAB5_UI_MEDIA_ACTION_SELECT_ITEM) {
         return;
     }
@@ -1449,71 +1729,22 @@ static void on_media_event(tab5_ui_module_id_t module,
     const media_file_entry_t *entry = &s_media_file_list.entries[token];
     if (module == TAB5_UI_MODULE_PICTURES &&
         entry->type == MEDIA_FILE_TYPE_JPEG) {
-        tab5_picture_preview_t next_preview = {0};
-        /* Decode once at the 1280x720 UI canvas size so the fullscreen
-         * viewer has real detail while the preview scales it down. */
-        const esp_err_t decode_result = tab5_picture_preview_decode(
-            entry->path, PICTURE_DECODE_MAX_WIDTH,
-            PICTURE_DECODE_MAX_HEIGHT, &next_preview);
-        if (decode_result != ESP_OK) {
-            /* UI callbacks already run with the BSP display lock held. */
-            tab5_ui_shell_set_module_status(TAB5_UI_MODULE_PICTURES,
-                                            STATUS_PICTURE_FAILED);
-            ESP_LOGW(TAG, "Could not decode JPEG preview path=%s result=%s",
-                     entry->path, esp_err_to_name(decode_result));
-            return;
-        }
-
-        tab5_picture_preview_t previous_preview = s_picture_preview;
-        s_picture_preview = next_preview;
-        s_picture_preview_image = (lv_image_dsc_t) {
-            .header = {
-                .magic = LV_IMAGE_HEADER_MAGIC,
-                .cf = LV_COLOR_FORMAT_RGB565,
-                .w = s_picture_preview.width,
-                .h = s_picture_preview.height,
-                .stride = s_picture_preview.stride,
-            },
-            .data_size = s_picture_preview.data_size,
-            .data = s_picture_preview.pixels,
-        };
-        if (!tab5_ui_shell_show_picture(&s_picture_preview_image,
-                                        entry->path)) {
-            tab5_picture_preview_release(&s_picture_preview);
-            s_picture_preview = previous_preview;
-            if (s_picture_preview.pixels != NULL) {
-                s_picture_preview_image = (lv_image_dsc_t) {
-                    .header = {
-                        .magic = LV_IMAGE_HEADER_MAGIC,
-                        .cf = LV_COLOR_FORMAT_RGB565,
-                        .w = s_picture_preview.width,
-                        .h = s_picture_preview.height,
-                        .stride = s_picture_preview.stride,
-                    },
-                    .data_size = s_picture_preview.data_size,
-                    .data = s_picture_preview.pixels,
-                };
-            } else {
-                memset(&s_picture_preview_image, 0,
-                       sizeof(s_picture_preview_image));
-                tab5_ui_shell_clear_picture();
-            }
-            ESP_LOGW(TAG, "Could not present decoded JPEG preview: %s",
-                     entry->path);
+        const esp_err_t decode_start = start_picture_decode(entry->path);
+        if (decode_start == ESP_ERR_INVALID_STATE) {
+            tab5_ui_shell_set_module_status(module, STATUS_MEDIA_BUSY);
+        } else if (decode_start != ESP_OK) {
+            tab5_ui_shell_set_module_status(module, STATUS_TASK_FAILED);
+            ESP_LOGE(TAG, "Could not start picture decode task: %s",
+                     esp_err_to_name(decode_start));
         } else {
-            tab5_picture_preview_release(&previous_preview);
-            memcpy(s_current_picture_path, entry->path,
-                   strlen(entry->path) + 1);
-            ESP_LOGI(TAG, "PICTURE_OPENED path=%s preview=%ux%u",
-                     entry->path, (unsigned)s_picture_preview.width,
-                     (unsigned)s_picture_preview.height);
+            tab5_ui_shell_set_module_status(module, STATUS_PICTURE_OPENING);
+            ESP_LOGI(TAG, "PICTURE_OPEN_REQUESTED path=%s", entry->path);
         }
         return;
     }
 
     if (module != TAB5_UI_MODULE_MUSIC ||
-        (entry->type != MEDIA_FILE_TYPE_WAV &&
-         entry->type != MEDIA_FILE_TYPE_OGG)) {
+        !media_file_type_is_audio(entry->type)) {
         return;
     }
     if (s_hardware_path_mutex == NULL) {
@@ -1536,14 +1767,16 @@ static const media_file_entry_t *voice_music_entry_at(size_t music_index)
     size_t seen = 0;
     for (size_t i = 0; i < s_media_file_list.count; ++i) {
         const media_file_entry_t *entry = &s_media_file_list.entries[i];
-        if (entry->type != MEDIA_FILE_TYPE_WAV &&
-            entry->type != MEDIA_FILE_TYPE_OGG) {
+        if (!media_file_type_is_audio(entry->type)) {
             continue;
         }
         if (seen == music_index) {
             return entry;
         }
         ++seen;
+        if (seen >= TAB5_MEDIA_VOICE_MAX_TRACKS) {
+            break;
+        }
     }
     return NULL;
 }
@@ -1575,9 +1808,11 @@ size_t tab5_media_voice_music_count(void)
 {
     size_t count = 0;
     for (size_t i = 0; i < s_media_file_list.count; ++i) {
-        const media_file_type_t type = s_media_file_list.entries[i].type;
-        if (type == MEDIA_FILE_TYPE_WAV || type == MEDIA_FILE_TYPE_OGG) {
+        if (media_file_type_is_audio(s_media_file_list.entries[i].type)) {
             ++count;
+            if (count >= TAB5_MEDIA_VOICE_MAX_TRACKS) {
+                break;
+            }
         }
     }
     return count;
@@ -1625,8 +1860,7 @@ esp_err_t tab5_media_voice_schedule_play(int index, const char *query,
         size_t seen = 0;
         for (size_t i = 0; i < s_media_file_list.count; ++i) {
             const media_file_entry_t *entry = &s_media_file_list.entries[i];
-            if (entry->type != MEDIA_FILE_TYPE_WAV &&
-                entry->type != MEDIA_FILE_TYPE_OGG) {
+            if (!media_file_type_is_audio(entry->type)) {
                 continue;
             }
             if (text_contains_casefold(media_file_basename(entry), query)) {
@@ -1635,6 +1869,9 @@ esp_err_t tab5_media_voice_schedule_play(int index, const char *query,
                 break;
             }
             ++seen;
+            if (seen >= TAB5_MEDIA_VOICE_MAX_TRACKS) {
+                break;
+            }
         }
     } else {
         return ESP_ERR_INVALID_ARG;
@@ -1660,7 +1897,7 @@ esp_err_t tab5_media_voice_schedule_play(int index, const char *query,
     *resolved_index = match_index + 1U;
     ESP_LOGI(TAG, "VOICE_MUSIC_QUEUED index=%u title=%s type=%s",
              (unsigned)*resolved_index, name,
-             match->type == MEDIA_FILE_TYPE_OGG ? "OGG" : "WAV");
+             media_file_type_name(match->type));
     return ESP_OK;
 }
 
@@ -1824,6 +2061,7 @@ void tab5_media_voice_stop_all(void)
 
 static void invalidate_media_ui(const char *status)
 {
+    cancel_picture_decode();
     if (!bsp_display_lock(portMAX_DELAY)) {
         return;
     }
@@ -1835,10 +2073,11 @@ static void invalidate_media_ui(const char *status)
         memset(&s_picture_preview_image, 0, sizeof(s_picture_preview_image));
         s_current_picture_path[0] = '\0';
     }
-    tab5_ui_shell_set_media_items(TAB5_UI_MODULE_MUSIC, NULL, 0, false,
-                                  status);
-    tab5_ui_shell_set_media_items(TAB5_UI_MODULE_PICTURES, NULL, 0, false,
-                                  status);
+    s_media_page = 0;
+    tab5_ui_shell_set_media_items(TAB5_UI_MODULE_MUSIC, NULL, 0, false, false,
+                                  false, status);
+    tab5_ui_shell_set_media_items(TAB5_UI_MODULE_PICTURES, NULL, 0, false, false,
+                                  false, status);
     bsp_display_unlock();
 }
 
@@ -1888,6 +2127,9 @@ static void on_module_selected(tab5_ui_module_id_t module, bool opened,
             voice_page_set_active(false);
             tab5_media_voice_stop_all();
         }
+        if (module == TAB5_UI_MODULE_PICTURES) {
+            cancel_picture_decode();
+        }
         if (module == TAB5_UI_MODULE_DEVICE_CONTROL) {
             robot_page_set_active(false);
         }
@@ -1908,7 +2150,6 @@ static void on_module_selected(tab5_ui_module_id_t module, bool opened,
     }
 
     ESP_LOGI(TAG, "TOUCH_NAV module=%s", module_name(module));
-    tab5_ui_shell_set_touch_status(STATUS_TOUCH_RECEIVED);
 
     if (module == TAB5_UI_MODULE_MUSIC ||
         module == TAB5_UI_MODULE_PICTURES) {

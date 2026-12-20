@@ -2,13 +2,11 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "lvgl.h"
 #include "libs/tjpgd/tjpgd.h"
 
 #include <stdio.h>
 #include <string.h>
 
-#define PICTURE_PREVIEW_PATH_MAX 512
 #define TJPGD_WORK_BUFFER_SIZE 4096
 
 static const char *TAG = "TAB5_PICTURE";
@@ -18,7 +16,7 @@ typedef struct {
     uint16_t source_width;
     uint16_t source_height;
     uint32_t written_pixels;
-    lv_fs_file_t file;
+    FILE *file;
 } picture_decode_context_t;
 
 static size_t jpeg_input(JDEC *decoder, uint8_t *buffer, size_t size)
@@ -28,19 +26,16 @@ static size_t jpeg_input(JDEC *decoder, uint8_t *buffer, size_t size)
         return 0;
     }
 
+    if (context->file == NULL) {
+        return 0;
+    }
     if (buffer != NULL) {
-        uint32_t bytes_read = 0;
-        if (lv_fs_read(&context->file, buffer, (uint32_t)size,
-                       &bytes_read) != LV_FS_RES_OK) {
-            return 0;
-        }
-        return bytes_read;
+        return fread(buffer, 1, size, context->file);
     }
 
-    uint32_t position = 0;
-    if (lv_fs_tell(&context->file, &position) != LV_FS_RES_OK ||
-        lv_fs_seek(&context->file, position + (uint32_t)size,
-                   LV_FS_SEEK_SET) != LV_FS_RES_OK) {
+    const long position = ftell(context->file);
+    if (position < 0 ||
+        fseek(context->file, position + (long)size, SEEK_SET) != 0) {
         return 0;
     }
     return size;
@@ -145,25 +140,21 @@ esp_err_t tab5_picture_preview_decode(const char *absolute_path,
 
     memset(preview, 0, sizeof(*preview));
 
-    char lvgl_path[PICTURE_PREVIEW_PATH_MAX];
-    const int path_length = snprintf(lvgl_path, sizeof(lvgl_path), "S:%s",
-                                     absolute_path);
-    if (path_length < 0 || (size_t)path_length >= sizeof(lvgl_path)) {
-        return ESP_ERR_INVALID_SIZE;
-    }
-
     picture_decode_context_t context = {0};
-    lv_fs_res_t fs_result = lv_fs_open(&context.file, lvgl_path,
-                                       LV_FS_MODE_RD);
-    if (fs_result != LV_FS_RES_OK) {
-        ESP_LOGW(TAG, "JPEG_OPEN_FAILED path=%s fs_result=%d",
-                 absolute_path, (int)fs_result);
+    context.file = fopen(absolute_path, "rb");
+    if (context.file == NULL) {
+        ESP_LOGW(TAG, "JPEG_OPEN_FAILED path=%s", absolute_path);
         return ESP_ERR_NOT_FOUND;
     }
 
-    uint8_t *work_buffer = lv_malloc(TJPGD_WORK_BUFFER_SIZE);
+    uint8_t *work_buffer = heap_caps_malloc(
+        TJPGD_WORK_BUFFER_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (work_buffer == NULL) {
-        lv_fs_close(&context.file);
+        work_buffer = heap_caps_malloc(
+            TJPGD_WORK_BUFFER_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (work_buffer == NULL) {
+        (void)fclose(context.file);
         return ESP_ERR_NO_MEM;
     }
 
@@ -173,8 +164,8 @@ esp_err_t tab5_picture_preview_decode(const char *absolute_path,
     if (jpeg_result != JDR_OK || decoder.width == 0 || decoder.height == 0) {
         ESP_LOGW(TAG, "JPEG_PREPARE_FAILED path=%s result=%d",
                  absolute_path, (int)jpeg_result);
-        lv_free(work_buffer);
-        lv_fs_close(&context.file);
+        heap_caps_free(work_buffer);
+        (void)fclose(context.file);
         return jpeg_result == JDR_MEM1 ? ESP_ERR_NO_MEM
                                        : ESP_ERR_INVALID_RESPONSE;
     }
@@ -188,16 +179,16 @@ esp_err_t tab5_picture_preview_decode(const char *absolute_path,
     preview->pixels = heap_caps_calloc(1, preview->data_size,
                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (preview->pixels == NULL) {
-        lv_free(work_buffer);
-        lv_fs_close(&context.file);
+        heap_caps_free(work_buffer);
+        (void)fclose(context.file);
         memset(preview, 0, sizeof(*preview));
         return ESP_ERR_NO_MEM;
     }
     context.preview = preview;
 
     jpeg_result = jd_decomp(&decoder, jpeg_output, 0);
-    lv_free(work_buffer);
-    lv_fs_close(&context.file);
+    heap_caps_free(work_buffer);
+    (void)fclose(context.file);
 
     const uint32_t expected_pixels =
         (uint32_t)preview->width * (uint32_t)preview->height;

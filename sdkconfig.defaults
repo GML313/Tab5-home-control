@@ -7,6 +7,8 @@ CONFIG_BSP_I2C_NUM=1
 CONFIG_BSP_I2S_NUM=1
 # Return BSP initialization errors to the application instead of panicking.
 CONFIG_BSP_ERROR_CHECK=n
+# Browser upload requests include a custom file-name header.
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_HEX=y
 CONFIG_SPIRAM_SPEED_200M=y
